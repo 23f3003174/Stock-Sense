@@ -4,8 +4,8 @@ import sqlite3
 from datetime import date, timedelta
 from typing import Any
 
-from app.schemas import ProductBatchCreate, SaleCreateRequest, UnmetRequestCreate
-from app.services.categories import resolve_category
+from app.schemas import ProductBatchCreate, SaleCreateRequest, UnmetRequestCreate, WastageCreate
+from app.services.categories import default_shelf_life_days, resolve_category
 from app.services.expiry import classify_batch, parse_expiry_date
 
 
@@ -146,17 +146,28 @@ def add_product_batch(
     today: date | None = None,
 ) -> dict[str, Any]:
     ref = today or date.today()
-    exp_date = parse_expiry_date(req.expiry_date)
+    category = resolve_category(req.product_name, req.category)
+    shelf_life_days = req.shelf_life_days
+    if req.expiry_date.strip():
+        exp_date = parse_expiry_date(req.expiry_date)
+    else:
+        # Vegetables, fruits and loose kirana goods have no printed expiry: use the usual
+        # shelf life for the category. Medicines must always have the real printed date.
+        shop = conn.execute("SELECT type FROM shops WHERE id = ?", (req.shop_id,)).fetchone()
+        if not shop or shop["type"] not in ("vendor", "kirana"):
+            raise ValueError("Expiry date is required for medicines")
+        shelf_life_days = default_shelf_life_days(category)
+        exp_date = ref + timedelta(days=shelf_life_days)
     supplier_id = _get_or_create_supplier(conn, req.shop_id, req.supplier_name)
     product_id = _get_or_create_product(
         conn,
         req.shop_id,
         req.product_name,
-        resolve_category(req.product_name, req.category),
+        category,
         req.unit,
         req.barcode,
         req.mrp or round(req.purchase_price * 1.18, 2),
-        req.shelf_life_days,
+        shelf_life_days,
         req.pack_size,
     )
 
@@ -355,3 +366,54 @@ def get_dead_stock(
             }
         )
     return items
+
+
+def record_wastage(
+    conn: sqlite3.Connection,
+    req: WastageCreate,
+    today: date | None = None,
+) -> dict[str, Any]:
+    """Record stock thrown away (spoiled, damaged, expired) and remove it from stock.
+
+    Takes from the earliest-expiring batches first, since those are what usually spoil.
+    The loss is valued at purchase price, so the loss report shows real money lost.
+    """
+    ref = date.fromisoformat(req.date) if req.date else (today or date.today())
+    prod = conn.execute(
+        "SELECT id, name, unit FROM products WHERE id = ? AND shop_id = ?",
+        (req.product_id, req.shop_id),
+    ).fetchone()
+    if not prod:
+        raise ValueError(f"Product {req.product_id} not found for shop {req.shop_id}")
+
+    batches = conn.execute(
+        "SELECT id, qty, purchase_price FROM batches WHERE product_id = ? AND qty > 0 ORDER BY expiry_date ASC, id ASC",
+        (req.product_id,),
+    ).fetchall()
+    available = sum(float(b["qty"]) for b in batches)
+    if available < req.qty:
+        raise ValueError(f"Only {available:g} {prod['unit']} of {prod['name']} in stock")
+
+    remaining = float(req.qty)
+    total_value = 0.0
+    for b in batches:
+        if remaining <= 0:
+            break
+        take = min(float(b["qty"]), remaining)
+        value = round(take * float(b["purchase_price"]), 2)
+        conn.execute("UPDATE batches SET qty = qty - ? WHERE id = ?", (take, b["id"]))
+        conn.execute(
+            "INSERT INTO wastage (shop_id, product_id, batch_id, qty, value, reason, date) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (req.shop_id, req.product_id, b["id"], take, value, req.reason, ref.isoformat()),
+        )
+        total_value += value
+        remaining -= take
+
+    return {
+        "product_id": req.product_id,
+        "product_name": prod["name"],
+        "qty": req.qty,
+        "value": round(total_value, 2),
+        "reason": req.reason,
+        "date": ref.isoformat(),
+    }

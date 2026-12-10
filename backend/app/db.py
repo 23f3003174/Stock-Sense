@@ -22,6 +22,10 @@ def get_connection(db_path: Path | None = None) -> sqlite3.Connection:
     conn = sqlite3.connect(str(path), check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
+    # Several phones can write at once: wait for a lock instead of failing, and use WAL so
+    # reads don't block writes.
+    conn.execute("PRAGMA busy_timeout = 5000")
+    conn.execute("PRAGMA journal_mode = WAL")
     return conn
 
 
@@ -234,6 +238,26 @@ CREATE TABLE IF NOT EXISTS price_points (
     date TEXT NOT NULL DEFAULT (date('now'))
 );
 
+-- Stock thrown away: spoiled vegetables, damaged packs, expired items not returned.
+CREATE TABLE IF NOT EXISTS wastage (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    shop_id INTEGER NOT NULL REFERENCES shops(id) ON DELETE CASCADE,
+    product_id INTEGER NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+    batch_id INTEGER REFERENCES batches(id) ON DELETE SET NULL,
+    qty REAL NOT NULL,
+    value REAL NOT NULL,
+    reason TEXT NOT NULL DEFAULT 'spoiled' CHECK(reason IN ('spoiled', 'expired', 'damaged', 'other')),
+    date TEXT NOT NULL DEFAULT (date('now'))
+);
+
+-- Login sessions: one random token per signed-in device.
+CREATE TABLE IF NOT EXISTS sessions (
+    token TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_wastage_shop_date ON wastage(shop_id, date);
 CREATE INDEX IF NOT EXISTS idx_products_shop ON products(shop_id);
 CREATE INDEX IF NOT EXISTS idx_products_barcode ON products(barcode);
 CREATE INDEX IF NOT EXISTS idx_batches_product ON batches(product_id);
@@ -243,6 +267,14 @@ CREATE INDEX IF NOT EXISTS idx_weather_loc_date ON weather_daily(location_key, d
 """
 
 
+def _ensure_column(conn: sqlite3.Connection, table: str, column: str, ddl: str) -> None:
+    cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    if column not in cols:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {ddl}")
+
+
 def init_db(conn: sqlite3.Connection) -> None:
     conn.executescript(SCHEMA_SQL)
+    # Columns added after the first release (CREATE TABLE IF NOT EXISTS won't add them).
+    _ensure_column(conn, "users", "pin_hash", "pin_hash TEXT NOT NULL DEFAULT ''")
     conn.commit()

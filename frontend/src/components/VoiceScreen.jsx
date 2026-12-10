@@ -3,13 +3,21 @@ import { apiPost } from '../api';
 import { t } from '../i18n';
 import CategorySelect from './CategorySelect.jsx';
 
-const SAMPLE_SENTENCES = [
-  'Dolo 650, das patte, batch AB123, expiry March 2027, rate 28 rupaye',
-  '2 Dolo 650 becha',
-  'ORS Powder kitna bacha hai?',
-];
+const SAMPLES = {
+  medical: [
+    'Dolo 650, das patte, batch AB123, expiry March 2027, rate 28 rupaye',
+    '2 Dolo 650 becha',
+    'ORS Powder kitna bacha hai?',
+  ],
+  vendor: ['Tamatar 20 kilo, rate 18 rupaye', '5 kilo Tamatar becha', 'Palak kitna bacha hai?'],
+  kirana: ['Toor dal 10 kilo, rate 120 rupaye', '2 kilo Toor dal becha', 'Toor dal kitna bacha hai?'],
+};
 
-export default function VoiceScreen({ lang, shopId, onBack, onDone, showToast }) {
+export default function VoiceScreen({ lang, shopId, shopType, onBack, onDone, showToast }) {
+  // Vegetables and loose kirana goods have no printed expiry; the server uses the usual
+  // shelf life instead. Medicines always need the real date.
+  const expiryRequired = shopType !== 'vendor' && shopType !== 'kirana';
+  const SAMPLE_SENTENCES = SAMPLES[shopType] || SAMPLES.medical;
   const [listening, setListening] = useState(false);
   const [transcript, setTranscript] = useState('');
   const [parsed, setParsed] = useState(null);
@@ -76,7 +84,7 @@ export default function VoiceScreen({ lang, shopId, onBack, onDone, showToast })
         showToast(queued ? 'Offline: sale queued for sync' : `Saved sale ✓ ${form.product_name} × ${form.qty}`);
       } else {
         // Never invent an expiry date: the whole expiry/return feature depends on it being real.
-        if (!String(form.expiry_date || '').trim()) {
+        if (expiryRequired && !String(form.expiry_date || '').trim()) {
           showToast('Please enter the expiry date before saving');
           setBusy(false);
           return;
@@ -126,7 +134,7 @@ export default function VoiceScreen({ lang, shopId, onBack, onDone, showToast })
           <div className="field">
             <label>Voice text</label>
             <input
-              placeholder="e.g. Dolo 650, das patte, batch AB123, expiry March 2027, rate 28"
+              placeholder={`e.g. ${SAMPLE_SENTENCES[0]}`}
               value={transcript}
               onChange={(e) => setTranscript(e.target.value)}
             />
@@ -195,7 +203,7 @@ export default function VoiceScreen({ lang, shopId, onBack, onDone, showToast })
                       <input value={form.batch_no} onChange={(e) => setForm({ ...form, batch_no: e.target.value })} />
                     </div>
                     <div className={`field grow ${lowSet.has('expiry_date') ? 'warn' : ''}`}>
-                      <label>Expiry (YYYY-MM-DD / MM/YYYY)</label>
+                      <label>Expiry (YYYY-MM-DD / MM/YYYY){expiryRequired ? '' : ' · optional'}</label>
                       <input value={form.expiry_date} onChange={(e) => setForm({ ...form, expiry_date: e.target.value })} />
                     </div>
                   </div>

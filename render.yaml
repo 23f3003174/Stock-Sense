@@ -1,0 +1,18 @@
+# Render blueprint: New + > Blueprint > pick this repo.
+# The disk keeps shop data across restarts and deploys. Without a disk, every restart
+# would wipe all shops' data, so don't remove it for the pilot.
+services:
+  - type: web
+    name: stocksaathi
+    runtime: docker
+    plan: starter
+    healthCheckPath: /health
+    envVars:
+      - key: STOCKSAATHI_DB_PATH
+        value: /data/stocksaathi.db
+      - key: STOCKSAATHI_DEMO
+        value: "1"
+    disk:
+      name: stocksaathi-data
+      mountPath: /data
+      sizeGB: 1

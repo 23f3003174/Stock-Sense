@@ -4,7 +4,19 @@ import json
 import sqlite3
 from datetime import date, timedelta
 
+from app.auth import hash_pin
 from app.services.categories import insert_default_weather_rules
+
+# Demo shop login: phone 98290 12345, PIN 1234. Real owners create their own shop.
+DEMO_PIN = "1234"
+
+
+def ensure_demo_pin(conn: sqlite3.Connection) -> None:
+    """Databases created before PIN login: give the demo owner the demo PIN so it can log in."""
+    conn.execute(
+        "UPDATE users SET pin_hash = ? WHERE phone = '+919829012345' AND pin_hash = ''",
+        (hash_pin(DEMO_PIN),),
+    )
 
 
 def seed_database(conn: sqlite3.Connection, reference_date: date | None = None) -> None:
@@ -18,8 +30,8 @@ def seed_database(conn: sqlite3.Connection, reference_date: date | None = None) 
     # 1. User & Shop (Ramesh ji, Sharma Medical Store, Jaipur)
     consent = json.dumps({"shared_model": True, "analytics": True, "accepted_at": today.isoformat()})
     cur = conn.execute(
-        "INSERT INTO users (phone, name, language, consent_flags) VALUES (?, ?, ?, ?)",
-        ("+919829012345", "Ramesh Sharma", "hi", consent),
+        "INSERT INTO users (phone, name, language, consent_flags, pin_hash) VALUES (?, ?, ?, ?, ?)",
+        ("+919829012345", "Ramesh Sharma", "hi", consent, hash_pin(DEMO_PIN)),
     )
     user_id = cur.lastrowid
 

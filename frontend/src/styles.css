@@ -460,3 +460,25 @@ h2 { font-size: 20px; margin: 2px 0 4px; }
 table { width: 100%; border-collapse: collapse; font-size: 13px; }
 th, td { padding: 7px 4px; border-bottom: 1px solid var(--line); text-align: left; }
 th { font-size: 11px; color: var(--muted); }
+
+/* Start screen: "who are you?" */
+.role-card {
+  all: unset;
+  box-sizing: border-box;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  padding: 12px;
+  margin-bottom: 8px;
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+}
+.role-card:hover { border-color: var(--brand); }
+.role-card.soon { opacity: 0.75; background: #fafbfc; }
+.role-icon { font-size: 28px; width: 36px; text-align: center; }
+
+.health-card { cursor: pointer; border-left: 4px solid var(--red); }
+.health-card .v { font-size: 20px; font-weight: 800; }

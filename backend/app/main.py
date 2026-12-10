@@ -9,7 +9,9 @@ from fastapi.staticfiles import StaticFiles
 
 from app.db import db_session, init_db
 from app.routers.api import router as api_router
-from app.seed import seed_database
+import os
+
+from app.seed import ensure_demo_pin, seed_database
 from app.services.categories import migrate_to_use_based_categories
 
 
@@ -17,7 +19,11 @@ from app.services.categories import migrate_to_use_based_categories
 async def lifespan(_: FastAPI):
     with db_session() as conn:
         init_db(conn)
-        seed_database(conn)
+        # The demo pharmacy (phone 98290 12345, PIN 1234) is for showing the app.
+        # Set STOCKSAATHI_DEMO=0 to start with an empty database.
+        if os.environ.get("STOCKSAATHI_DEMO", "1") != "0":
+            seed_database(conn)
+            ensure_demo_pin(conn)
         # Upgrade databases created before use-based categories (no-op once done).
         migrate_to_use_based_categories(conn)
     yield
@@ -25,7 +31,7 @@ async def lifespan(_: FastAPI):
 
 app = FastAPI(
     title="StockSaathi API",
-    version="0.1.0",
+    version="0.2.0",
     description="Voice-first, weather-aware inventory & demand forecasting backend for India's small retailers",
     lifespan=lifespan,
 )

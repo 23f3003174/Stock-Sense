@@ -5,35 +5,41 @@ import sqlite3
 from datetime import date
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Query
+import time
 
+from fastapi import APIRouter, Depends, HTTPException, Query
+
+from app.auth import Auth, create_session, get_auth, hash_pin, normalize_phone, require_shop, verify_pin
 from app.db import db_session
 from app.schemas import (
     BillConfirmRequest,
     BillParseRequest,
     BuySuggestionAction,
+    LoginRequest,
     PricePointCreate,
     ProductBatchCreate,
+    RegisterRequest,
     ReturnClaimCreate,
     SaleCreateRequest,
-    SendOtpRequest,
     ShopSetupRequest,
     SupplierCreate,
     SupplierUpdate,
     SyncBatchRequest,
     UnmetRequestCreate,
-    VerifyOtpRequest,
     VoiceParseRequest,
+    WastageCreate,
 )
 from app.services.categories import CATEGORIES_BY_SHOP_TYPE, GENERAL
 from app.services.expiry import create_return_claim, get_expiry_summary, parse_expiry_date
 from app.services.forecasting import generate_buy_suggestions
+from app.services.insights import analyze_shop
 from app.services.inventory import (
     add_product_batch,
     get_dead_stock,
     get_stock_list,
     record_sale,
     record_unmet_request,
+    record_wastage,
 )
 from app.services.prices import add_price_point, get_market_prices
 from app.services.voice_ocr import parse_bill_text, parse_voice_transcript
@@ -59,67 +65,102 @@ def _get_shop_context(conn: sqlite3.Connection, shop_id: int) -> dict[str, Any]:
     return data
 
 
-# --- F1: Phone OTP Login, Shop Setup & DPDP Privacy ---
+# --- F1: Phone + PIN login, shop setup & DPDP privacy ---
 
-@router.post("/auth/send-otp")
-def send_otp(req: SendOtpRequest) -> dict[str, Any]:
+# Simple brute-force protection: 5 wrong PINs locks that phone for 10 minutes.
+_FAILED_LOGINS: dict[str, list[float]] = {}
+_MAX_FAILS, _LOCK_SECONDS = 5, 600
+
+
+def _check_lock(phone: str) -> None:
+    now = time.time()
+    recent = [t for t in _FAILED_LOGINS.get(phone, []) if now - t < _LOCK_SECONDS]
+    _FAILED_LOGINS[phone] = recent
+    if len(recent) >= _MAX_FAILS:
+        raise HTTPException(status_code=429, detail="Too many wrong PINs. Try again in 10 minutes.")
+
+
+def _consent_json(shared: bool, analytics: bool) -> str:
+    return json.dumps({"shared_model": shared, "analytics": analytics, "accepted_at": date.today().isoformat()})
+
+
+@router.post("/auth/register")
+def register(req: RegisterRequest) -> dict[str, Any]:
+    """New shop owner: phone + PIN + shop details. Returns a login token."""
+    phone = normalize_phone(req.phone)
     with db_session() as conn:
-        user = conn.execute("SELECT id, name, language FROM users WHERE phone = ?", (req.phone,)).fetchone()
-        if not user:
-            cur = conn.execute(
-                "INSERT INTO users (phone, language) VALUES (?, ?)",
-                (req.phone, req.language),
+        user = conn.execute("SELECT id, pin_hash FROM users WHERE phone = ?", (phone,)).fetchone()
+        if user and user["pin_hash"]:
+            raise HTTPException(status_code=409, detail="This number is already registered. Please log in with your PIN.")
+        consent = _consent_json(req.consent_shared_model, req.consent_analytics)
+        if user:
+            user_id = int(user["id"])
+            conn.execute(
+                "UPDATE users SET name = ?, language = ?, consent_flags = ?, pin_hash = ? WHERE id = ?",
+                (req.owner_name.strip(), req.language, consent, hash_pin(req.pin), user_id),
             )
-            user_id = cur.lastrowid
         else:
-            user_id = user["id"]
-            conn.execute("UPDATE users SET language = ? WHERE id = ?", (req.language, user_id))
-        return {
-            "status": "otp_sent",
-            "user_id": user_id,
-            "phone": req.phone,
-            "demo_otp": "1234",
-            "message": "OTP sent (demo OTP: 1234)",
-        }
+            cur = conn.execute(
+                "INSERT INTO users (phone, name, language, consent_flags, pin_hash) VALUES (?, ?, ?, ?, ?)",
+                (phone, req.owner_name.strip(), req.language, consent, hash_pin(req.pin)),
+            )
+            user_id = int(cur.lastrowid)
+        shop = conn.execute("SELECT id FROM shops WHERE owner_id = ?", (user_id,)).fetchone()
+        if shop:
+            shop_id = int(shop["id"])
+        else:
+            cur = conn.execute(
+                "INSERT INTO shops (owner_id, name, type, lat, lng, address) VALUES (?, ?, ?, ?, ?, ?)",
+                (user_id, req.shop_name.strip(), req.shop_type, req.lat, req.lng, req.address),
+            )
+            shop_id = int(cur.lastrowid)
+            conn.execute(
+                "INSERT INTO suppliers (shop_id, name, return_window_days) VALUES (?, ?, ?)",
+                (shop_id, "Mandi" if req.shop_type == "vendor" else "Primary Distributor",
+                 0 if req.shop_type == "vendor" else req.default_return_window_days),
+            )
+        token = create_session(conn, user_id)
+        return {"token": token, "user_id": user_id, "shop_id": shop_id, "shop": _get_shop_context(conn, shop_id)}
 
 
-@router.post("/auth/verify-otp")
-def verify_otp(req: VerifyOtpRequest) -> dict[str, Any]:
-    if req.otp.strip() != "1234":
-        raise HTTPException(status_code=400, detail="Invalid OTP. Use 1234 for pilot/demo mode.")
+@router.post("/auth/login")
+def login(req: LoginRequest) -> dict[str, Any]:
+    phone = normalize_phone(req.phone)
+    _check_lock(phone)
     with db_session() as conn:
-        user = conn.execute("SELECT * FROM users WHERE phone = ?", (req.phone,)).fetchone()
-        if not user:
-            cur = conn.execute("INSERT INTO users (phone, language) VALUES (?, ?)", (req.phone, req.language))
-            user_id = cur.lastrowid
-        else:
-            user_id = user["id"]
-        # Only ever return the caller's own shop. A new user must go through shop setup;
-        # never fall back to another owner's shop (that would expose their data).
-        shop = conn.execute("SELECT * FROM shops WHERE owner_id = ? ORDER BY id ASC LIMIT 1", (user_id,)).fetchone()
-        return {
-            "authenticated": True,
-            "user_id": user_id,
-            "shop_id": shop["id"] if shop else None,
-            "needs_setup": shop is None,
-        }
+        user = conn.execute("SELECT id, pin_hash FROM users WHERE phone = ?", (phone,)).fetchone()
+        if not user or not user["pin_hash"] or not verify_pin(req.pin, user["pin_hash"]):
+            _FAILED_LOGINS.setdefault(phone, []).append(time.time())
+            raise HTTPException(status_code=401, detail="Wrong phone number or PIN")
+        _FAILED_LOGINS.pop(phone, None)
+        token = create_session(conn, int(user["id"]))
+        shop = conn.execute("SELECT id FROM shops WHERE owner_id = ? ORDER BY id LIMIT 1", (user["id"],)).fetchone()
+        return {"token": token, "user_id": int(user["id"]), "shop_id": shop["id"] if shop else None}
+
+
+@router.post("/auth/logout")
+def logout(auth: Auth = Depends(get_auth)) -> dict[str, Any]:
+    with db_session() as conn:
+        conn.execute("DELETE FROM sessions WHERE user_id = ?", (auth.user_id,))
+    return {"logged_out": True}
+
+
+@router.get("/auth/me")
+def me(auth: Auth = Depends(get_auth)) -> dict[str, Any]:
+    with db_session() as conn:
+        shop = _get_shop_context(conn, auth.shop_id) if auth.shop_id else None
+    return {"user_id": auth.user_id, "shop_id": auth.shop_id, "shop": shop}
 
 
 @router.post("/shop/setup")
-def setup_shop(req: ShopSetupRequest) -> dict[str, Any]:
+def setup_shop(req: ShopSetupRequest, auth: Auth = Depends(get_auth)) -> dict[str, Any]:
+    """Update the logged-in owner's shop details."""
     with db_session() as conn:
-        consent = json.dumps(
-            {
-                "shared_model": req.consent_shared_model,
-                "analytics": req.consent_analytics,
-                "accepted_at": date.today().isoformat(),
-            }
-        )
         conn.execute(
             "UPDATE users SET name = ?, language = ?, consent_flags = ? WHERE id = ?",
-            (req.owner_name.strip(), req.language, consent, req.user_id),
+            (req.owner_name.strip(), req.language, _consent_json(req.consent_shared_model, req.consent_analytics), auth.user_id),
         )
-        existing_shop = conn.execute("SELECT id FROM shops WHERE owner_id = ?", (req.user_id,)).fetchone()
+        existing_shop = conn.execute("SELECT id FROM shops WHERE owner_id = ?", (auth.user_id,)).fetchone()
         if existing_shop:
             shop_id = int(existing_shop["id"])
             conn.execute(
@@ -129,7 +170,7 @@ def setup_shop(req: ShopSetupRequest) -> dict[str, Any]:
         else:
             cur = conn.execute(
                 "INSERT INTO shops (owner_id, name, type, lat, lng, address) VALUES (?, ?, ?, ?, ?, ?)",
-                (req.user_id, req.shop_name.strip(), req.shop_type, req.lat, req.lng, req.address),
+                (auth.user_id, req.shop_name.strip(), req.shop_type, req.lat, req.lng, req.address),
             )
             shop_id = int(cur.lastrowid)
             conn.execute(
@@ -140,14 +181,16 @@ def setup_shop(req: ShopSetupRequest) -> dict[str, Any]:
 
 
 @router.get("/shop/{shop_id}")
-def get_shop(shop_id: int) -> dict[str, Any]:
+def get_shop(shop_id: int, auth: Auth = Depends(get_auth)) -> dict[str, Any]:
+    require_shop(auth, shop_id)
     with db_session() as conn:
         return _get_shop_context(conn, shop_id)
 
 
 @router.get("/shop/{shop_id}/export")
-def export_shop_data(shop_id: int) -> dict[str, Any]:
+def export_shop_data(shop_id: int, auth: Auth = Depends(get_auth)) -> dict[str, Any]:
     """DPDP Act 2023 compliance: full JSON data export for the shop owner."""
+    require_shop(auth, shop_id)
     with db_session() as conn:
         shop = _get_shop_context(conn, shop_id)
         products = [dict(r) for r in conn.execute("SELECT * FROM products WHERE shop_id = ?", (shop_id,)).fetchall()]
@@ -160,6 +203,7 @@ def export_shop_data(shop_id: int) -> dict[str, Any]:
         ]
         sales = [dict(r) for r in conn.execute("SELECT * FROM sales WHERE shop_id = ?", (shop_id,)).fetchall()]
         suppliers = [dict(r) for r in conn.execute("SELECT * FROM suppliers WHERE shop_id = ?", (shop_id,)).fetchall()]
+        wastage = [dict(r) for r in conn.execute("SELECT * FROM wastage WHERE shop_id = ?", (shop_id,)).fetchall()]
         return {
             "exported_at": date.today().isoformat(),
             "shop": shop,
@@ -167,17 +211,19 @@ def export_shop_data(shop_id: int) -> dict[str, Any]:
             "products": products,
             "batches": batches,
             "sales": sales,
+            "wastage": wastage,
         }
 
 
 @router.delete("/shop/{shop_id}/data")
-def delete_shop_data(shop_id: int) -> dict[str, Any]:
+def delete_shop_data(shop_id: int, auth: Auth = Depends(get_auth)) -> dict[str, Any]:
     """DPDP Act 2023 compliance: erase the shop and its owner's personal record.
 
     Deleting the user row cascades (ON DELETE CASCADE) to the shop and every table that
     references it: suppliers, products, batches, sales, purchases, returns, alerts,
     stock-outs, unmet requests, forecasts and buy suggestions.
     """
+    require_shop(auth, shop_id)
     with db_session() as conn:
         shop = _get_shop_context(conn, shop_id)
         conn.execute("DELETE FROM users WHERE id = ?", (shop["owner_id"],))
@@ -187,13 +233,15 @@ def delete_shop_data(shop_id: int) -> dict[str, Any]:
 # --- F11: Home Daily Summary ---
 
 @router.get("/dashboard/{shop_id}")
-def get_dashboard(shop_id: int) -> dict[str, Any]:
+def get_dashboard(shop_id: int, auth: Auth = Depends(get_auth)) -> dict[str, Any]:
+    require_shop(auth, shop_id)
     with db_session() as conn:
         shop = _get_shop_context(conn, shop_id)
         expiry = get_expiry_summary(conn, shop_id)
         weather = get_weather_and_tips(conn, shop_id)
         forecast = generate_buy_suggestions(conn, shop_id)
         prices = get_market_prices(conn, category="Vegetables")
+        health = analyze_shop(conn, shop_id, days=30)
 
         total_units_row = conn.execute(
             """
@@ -224,6 +272,14 @@ def get_dashboard(shop_id: int) -> dict[str, Any]:
                 "total_units": int(total_units_row["total_units"]) if total_units_row else 0,
                 "sku_count": int(total_units_row["sku_count"]) if total_units_row else 0,
             },
+            "health": {
+                "money_lost": health["summary"]["money_lost"],
+                "profit_missed": health["summary"]["profit_missed"],
+                "money_at_risk": health["summary"]["money_at_risk"],
+                "top_issue": health["issues"][0]["title"] if health["issues"] else None,
+                "top_action": health["top_actions"][0]["action"] if health["top_actions"] else None,
+                "top_action_hi": health["top_actions"][0]["action_hi"] if health["top_actions"] else None,
+            },
             "top_prices": prices[:3],
             "daily_summary_hindi": (
                 f"Aaj ke kaam: {len(expiry['return_items'])} items return karein (₹{expiry['returnable_value']:.0f}), "
@@ -240,7 +296,9 @@ def list_inventory(
     search: str = Query("", max_length=100),
     status: str = Query("all"),
     category: str = Query("all"),
+    auth: Auth = Depends(get_auth),
 ) -> dict[str, Any]:
+    require_shop(auth, shop_id)
     with db_session() as conn:
         items = get_stock_list(conn, shop_id, search=search, status_filter=status, category=category)
         cats = [
@@ -254,15 +312,17 @@ def list_inventory(
 
 
 @router.get("/categories/{shop_id}")
-def list_categories(shop_id: int) -> dict[str, Any]:
+def list_categories(shop_id: int, auth: Auth = Depends(get_auth)) -> dict[str, Any]:
     """Use-based categories for this shop's type (what an item treats/is used for)."""
+    require_shop(auth, shop_id)
     with db_session() as conn:
         shop = _get_shop_context(conn, shop_id)
         return {"shop_type": shop["type"], "categories": CATEGORIES_BY_SHOP_TYPE.get(shop["type"], [GENERAL])}
 
 
 @router.get("/products/{shop_id}/lookup")
-def barcode_lookup(shop_id: int, barcode: str = Query(..., min_length=1)) -> dict[str, Any]:
+def barcode_lookup(shop_id: int, barcode: str = Query(..., min_length=1), auth: Auth = Depends(get_auth)) -> dict[str, Any]:
+    require_shop(auth, shop_id)
     with db_session() as conn:
         row = conn.execute(
             """
@@ -280,7 +340,8 @@ def barcode_lookup(shop_id: int, barcode: str = Query(..., min_length=1)) -> dic
 
 
 @router.post("/inventory/batch")
-def create_batch(req: ProductBatchCreate) -> dict[str, Any]:
+def create_batch(req: ProductBatchCreate, auth: Auth = Depends(get_auth)) -> dict[str, Any]:
+    req.shop_id = require_shop(auth)
     with db_session() as conn:
         try:
             return add_product_batch(conn, req)
@@ -289,7 +350,8 @@ def create_batch(req: ProductBatchCreate) -> dict[str, Any]:
 
 
 @router.post("/sales")
-def create_sale(req: SaleCreateRequest) -> dict[str, Any]:
+def create_sale(req: SaleCreateRequest, auth: Auth = Depends(get_auth)) -> dict[str, Any]:
+    req.shop_id = require_shop(auth)
     with db_session() as conn:
         try:
             return record_sale(conn, req)
@@ -298,13 +360,15 @@ def create_sale(req: SaleCreateRequest) -> dict[str, Any]:
 
 
 @router.post("/unmet-requests")
-def create_unmet_request(req: UnmetRequestCreate) -> dict[str, Any]:
+def create_unmet_request(req: UnmetRequestCreate, auth: Auth = Depends(get_auth)) -> dict[str, Any]:
+    req.shop_id = require_shop(auth)
     with db_session() as conn:
         return record_unmet_request(conn, req)
 
 
 @router.get("/inventory/{shop_id}/dead-stock")
-def dead_stock_report(shop_id: int, inactive_days: int = Query(60, ge=15, le=365)) -> dict[str, Any]:
+def dead_stock_report(shop_id: int, inactive_days: int = Query(60, ge=15, le=365), auth: Auth = Depends(get_auth)) -> dict[str, Any]:
+    require_shop(auth, shop_id)
     with db_session() as conn:
         items = get_dead_stock(conn, shop_id, inactive_days=inactive_days)
         return {"inactive_days": inactive_days, "items": items}
@@ -313,14 +377,16 @@ def dead_stock_report(shop_id: int, inactive_days: int = Query(60, ge=15, le=365
 # --- Suppliers & F3: Expiry & Return Assistant ---
 
 @router.get("/suppliers/{shop_id}")
-def list_suppliers(shop_id: int) -> list[dict[str, Any]]:
+def list_suppliers(shop_id: int, auth: Auth = Depends(get_auth)) -> list[dict[str, Any]]:
+    require_shop(auth, shop_id)
     with db_session() as conn:
         rows = conn.execute("SELECT * FROM suppliers WHERE shop_id = ? ORDER BY name ASC", (shop_id,)).fetchall()
         return [dict(r) for r in rows]
 
 
 @router.post("/suppliers")
-def create_supplier(req: SupplierCreate) -> dict[str, Any]:
+def create_supplier(req: SupplierCreate, auth: Auth = Depends(get_auth)) -> dict[str, Any]:
+    req.shop_id = require_shop(auth)
     with db_session() as conn:
         cur = conn.execute(
             "INSERT INTO suppliers (shop_id, name, phone, return_window_days) VALUES (?, ?, ?, ?)",
@@ -330,9 +396,10 @@ def create_supplier(req: SupplierCreate) -> dict[str, Any]:
 
 
 @router.patch("/suppliers/{supplier_id}")
-def update_supplier(supplier_id: int, req: SupplierUpdate) -> dict[str, Any]:
+def update_supplier(supplier_id: int, req: SupplierUpdate, auth: Auth = Depends(get_auth)) -> dict[str, Any]:
+    my_shop = require_shop(auth)
     with db_session() as conn:
-        row = conn.execute("SELECT * FROM suppliers WHERE id = ?", (supplier_id,)).fetchone()
+        row = conn.execute("SELECT * FROM suppliers WHERE id = ? AND shop_id = ?", (supplier_id, my_shop)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Supplier not found")
         name = req.name if req.name is not None else row["name"]
@@ -346,13 +413,15 @@ def update_supplier(supplier_id: int, req: SupplierUpdate) -> dict[str, Any]:
 
 
 @router.get("/expiry/{shop_id}")
-def expiry_summary(shop_id: int) -> dict[str, Any]:
+def expiry_summary(shop_id: int, auth: Auth = Depends(get_auth)) -> dict[str, Any]:
+    require_shop(auth, shop_id)
     with db_session() as conn:
         return get_expiry_summary(conn, shop_id)
 
 
 @router.post("/returns")
-def submit_return_claim(req: ReturnClaimCreate) -> dict[str, Any]:
+def submit_return_claim(req: ReturnClaimCreate, auth: Auth = Depends(get_auth)) -> dict[str, Any]:
+    req.shop_id = require_shop(auth)
     with db_session() as conn:
         try:
             return create_return_claim(conn, req.shop_id, req.supplier_id, req.batch_ids, req.mark_returned)
@@ -363,22 +432,27 @@ def submit_return_claim(req: ReturnClaimCreate) -> dict[str, Any]:
 # --- F4 & F6: Voice-to-Data & Bill Scanning OCR ---
 
 @router.post("/voice/parse")
-def voice_parse(req: VoiceParseRequest) -> dict[str, Any]:
+def voice_parse(req: VoiceParseRequest, auth: Auth = Depends(get_auth)) -> dict[str, Any]:
+    req.shop_id = require_shop(auth)
     with db_session() as conn:
         return parse_voice_transcript(conn, req.shop_id, req.transcript)
 
 
 @router.post("/bill/parse")
-def bill_parse(req: BillParseRequest) -> dict[str, Any]:
+def bill_parse(req: BillParseRequest, auth: Auth = Depends(get_auth)) -> dict[str, Any]:
+    req.shop_id = require_shop(auth)
     with db_session() as conn:
         return parse_bill_text(conn, req.shop_id, req.raw_text)
 
 
 @router.post("/bill/confirm")
-def bill_confirm(req: BillConfirmRequest) -> dict[str, Any]:
+def bill_confirm(req: BillConfirmRequest, auth: Auth = Depends(get_auth)) -> dict[str, Any]:
+    req.shop_id = require_shop(auth)
     # Validate every row before writing anything, so a bad row can't leave a half-imported bill.
     bad_rows = []
     for idx, item in enumerate(req.items, 1):
+        if not item.expiry_date.strip():
+            continue  # allowed for vendors/kirana; add_product_batch decides
         try:
             parse_expiry_date(item.expiry_date)
         except ValueError:
@@ -387,8 +461,9 @@ def bill_confirm(req: BillConfirmRequest) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail="Fix expiry dates before saving: " + "; ".join(bad_rows))
     with db_session() as conn:
         added: list[dict[str, Any]] = []
-        for item in req.items:
-            res = add_product_batch(
+        for idx, item in enumerate(req.items, 1):
+            try:
+                res = add_product_batch(
                 conn,
                 ProductBatchCreate(
                     shop_id=req.shop_id,
@@ -402,7 +477,10 @@ def bill_confirm(req: BillConfirmRequest) -> dict[str, Any]:
                     qty=item.qty,
                     purchase_price=item.purchase_price,
                 ),
-            )
+                )
+            except ValueError as exc:
+                # db_session rolls back the whole bill, so nothing is half-imported
+                raise HTTPException(status_code=400, detail=f"row {idx} ({item.product_name}): {exc}") from exc
             added.append(res)
         return {"added_count": len(added), "items": added}
 
@@ -410,7 +488,8 @@ def bill_confirm(req: BillConfirmRequest) -> dict[str, Any]:
 # --- F8: Weather & Season Tips ---
 
 @router.get("/weather/{shop_id}")
-async def weather_tips(shop_id: int, live: bool = Query(False)) -> dict[str, Any]:
+async def weather_tips(shop_id: int, live: bool = Query(False), auth: Auth = Depends(get_auth)) -> dict[str, Any]:
+    require_shop(auth, shop_id)
     with db_session() as conn:
         shop = _get_shop_context(conn, shop_id)
         sync_info = {"source": "offline-cache", "days_updated": 0}
@@ -421,18 +500,60 @@ async def weather_tips(shop_id: int, live: bool = Query(False)) -> dict[str, Any
         return tips
 
 
+# --- Wastage & business health (loss analysis) ---
+
+@router.post("/wastage")
+def create_wastage(req: WastageCreate, auth: Auth = Depends(get_auth)) -> dict[str, Any]:
+    req.shop_id = require_shop(auth)
+    with db_session() as conn:
+        try:
+            return record_wastage(conn, req)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/wastage/{shop_id}")
+def list_wastage(shop_id: int, days: int = Query(30, ge=1, le=365), auth: Auth = Depends(get_auth)) -> dict[str, Any]:
+    require_shop(auth, shop_id)
+    with db_session() as conn:
+        rows = conn.execute(
+            """
+            SELECT w.date, p.name AS product_name, p.unit, SUM(w.qty) AS qty, SUM(w.value) AS value, w.reason
+            FROM wastage w JOIN products p ON p.id = w.product_id
+            WHERE w.shop_id = ? AND w.date >= date('now', ?)
+            GROUP BY w.date, w.product_id, w.reason
+            ORDER BY w.date DESC, value DESC
+            """,
+            (shop_id, f"-{days} days"),
+        ).fetchall()
+        items = [dict(r) for r in rows]
+        return {"days": days, "total_value": round(sum(i["value"] for i in items), 2), "items": items}
+
+
+@router.get("/insights/{shop_id}")
+def business_health(shop_id: int, days: int = Query(30, ge=7, le=365), auth: Auth = Depends(get_auth)) -> dict[str, Any]:
+    """Where the shop is losing money, with a rupee value and fixes for each problem."""
+    require_shop(auth, shop_id)
+    with db_session() as conn:
+        return analyze_shop(conn, shop_id, days=days)
+
+
 # --- F9: Demand Forecasting & Buy Suggestions ---
 
 @router.get("/forecast/{shop_id}")
-def forecast_suggestions(shop_id: int, horizon_days: int = Query(7, ge=1, le=30)) -> dict[str, Any]:
+def forecast_suggestions(shop_id: int, horizon_days: int = Query(7, ge=1, le=30), auth: Auth = Depends(get_auth)) -> dict[str, Any]:
+    require_shop(auth, shop_id)
     with db_session() as conn:
         return generate_buy_suggestions(conn, shop_id, horizon_days=horizon_days)
 
 
 @router.post("/forecast/suggestion/{suggestion_id}/action")
-def act_on_suggestion(suggestion_id: int, req: BuySuggestionAction) -> dict[str, Any]:
+def act_on_suggestion(suggestion_id: int, req: BuySuggestionAction, auth: Auth = Depends(get_auth)) -> dict[str, Any]:
+    my_shop = require_shop(auth)
     with db_session() as conn:
-        row = conn.execute("SELECT * FROM buy_suggestions WHERE id = ?", (suggestion_id,)).fetchone()
+        row = conn.execute(
+            "SELECT * FROM buy_suggestions WHERE id = ? AND shop_id = ?", (suggestion_id, my_shop)
+        ).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Suggestion not found")
         new_qty = req.edited_qty if (req.status == "edited" and req.edited_qty is not None) else row["qty"]
@@ -456,7 +577,8 @@ def list_prices(
 
 
 @router.post("/prices")
-def submit_price_point(req: PricePointCreate) -> dict[str, Any]:
+def submit_price_point(req: PricePointCreate, auth: Auth = Depends(get_auth)) -> dict[str, Any]:
+    require_shop(auth)
     with db_session() as conn:
         return add_price_point(conn, req)
 
@@ -464,7 +586,8 @@ def submit_price_point(req: PricePointCreate) -> dict[str, Any]:
 # --- F13: Offline Sync Batch ---
 
 @router.post("/sync")
-def sync_offline_actions(req: SyncBatchRequest) -> dict[str, Any]:
+def sync_offline_actions(req: SyncBatchRequest, auth: Auth = Depends(get_auth)) -> dict[str, Any]:
+    req.shop_id = require_shop(auth)
     results: list[dict[str, Any]] = []
     with db_session() as conn:
         for action in req.actions:
@@ -479,6 +602,8 @@ def sync_offline_actions(req: SyncBatchRequest) -> dict[str, Any]:
                     res = record_sale(conn, SaleCreateRequest(shop_id=req.shop_id, **action.payload))
                 elif action.action_type == "unmet_request":
                     res = record_unmet_request(conn, UnmetRequestCreate(shop_id=req.shop_id, **action.payload))
+                elif action.action_type == "wastage":
+                    res = record_wastage(conn, WastageCreate(shop_id=req.shop_id, **action.payload))
                 elif action.action_type == "buy_action":
                     sug_id = int(action.payload["suggestion_id"])
                     status = action.payload["status"]
