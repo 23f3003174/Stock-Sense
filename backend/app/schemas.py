@@ -16,7 +16,7 @@ class VerifyOtpRequest(BaseModel):
 
 
 class ShopSetupRequest(BaseModel):
-    user_id: int
+    user_id: Optional[int] = None  # ignored: the shop is always the logged-in owner's
     owner_name: str = Field(..., min_length=1)
     language: Literal["hi", "en", "mr", "ta"] = "hi"
     shop_name: str = Field(..., min_length=1)
@@ -54,7 +54,9 @@ class ProductBatchCreate(BaseModel):
     pack_size: int = Field(1, ge=1)
     supplier_name: str = "Gupta Pharma"
     batch_no: str = ""
-    expiry_date: str = Field(..., min_length=4)
+    # Required for medicines. For vegetable vendors and kirana stores it may be left
+    # blank: the expiry is then set from the item's usual shelf life.
+    expiry_date: str = ""
     qty: float = Field(..., gt=0)
     purchase_price: float = Field(0, ge=0)
 
@@ -93,7 +95,7 @@ class BillConfirmItem(BaseModel):
     category: str = ""
     unit: str = "strip"
     batch_no: str = ""
-    expiry_date: str
+    expiry_date: str = ""
     qty: float = Field(..., gt=0)
     purchase_price: float = Field(0, ge=0)
     mrp: float = Field(0, ge=0)
@@ -130,10 +132,38 @@ class PricePointCreate(BaseModel):
 
 class SyncAction(BaseModel):
     client_id: str
-    action_type: Literal["add_batch", "record_sale", "unmet_request", "buy_action"]
+    action_type: Literal["add_batch", "record_sale", "unmet_request", "buy_action", "wastage"]
     payload: dict
 
 
 class SyncBatchRequest(BaseModel):
     shop_id: int = 1
     actions: list[SyncAction]
+
+
+class WastageCreate(BaseModel):
+    shop_id: int = 1
+    product_id: int
+    qty: float = Field(..., gt=0)
+    reason: Literal["spoiled", "expired", "damaged", "other"] = "spoiled"
+    date: Optional[str] = None
+
+
+class LoginRequest(BaseModel):
+    phone: str = Field(..., min_length=10, max_length=15)
+    pin: str = Field(..., min_length=4, max_length=6, pattern=r"^\d+$")
+
+
+class RegisterRequest(BaseModel):
+    phone: str = Field(..., min_length=10, max_length=15)
+    pin: str = Field(..., min_length=4, max_length=6, pattern=r"^\d+$")
+    owner_name: str = Field(..., min_length=1)
+    language: Literal["hi", "en", "mr", "ta"] = "hi"
+    shop_name: str = Field(..., min_length=1)
+    shop_type: Literal["pharmacy", "vet", "kirana", "vendor"] = "pharmacy"
+    lat: float = 26.9124
+    lng: float = 75.7873
+    address: str = ""
+    consent_shared_model: bool = True
+    consent_analytics: bool = True
+    default_return_window_days: int = Field(90, ge=0, le=365)

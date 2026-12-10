@@ -1,6 +1,44 @@
 const CACHE_PREFIX = 'stocksaathi_cache_';
 const QUEUE_KEY = 'stocksaathi_offline_queue';
 const FAILED_KEY = 'stocksaathi_sync_failed';
+const TOKEN_KEY = 'stocksaathi_token';
+
+export function getToken() {
+  return localStorage.getItem(TOKEN_KEY) || '';
+}
+
+export function setToken(token) {
+  if (token) localStorage.setItem(TOKEN_KEY, token);
+  else localStorage.removeItem(TOKEN_KEY);
+}
+
+/** Log out on this device: forget the token and cached shop data (not the offline queue). */
+export function clearSession() {
+  setToken('');
+  Object.keys(localStorage)
+    .filter((k) => k.startsWith(CACHE_PREFIX))
+    .forEach((k) => localStorage.removeItem(k));
+}
+
+function authHeaders(extra = {}) {
+  const token = getToken();
+  return token ? { ...extra, Authorization: `Bearer ${token}` } : extra;
+}
+
+// A 401 means the login expired or was removed: tell the app to show the login screen.
+function checkAuth(res) {
+  if (res.status === 401 && getToken()) {
+    window.dispatchEvent(new Event('stocksaathi:logout'));
+  }
+}
+
+/** Errors the server answered with (bad input, not allowed) must not be hidden by the cache. */
+class HttpError extends Error {
+  constructor(message, status) {
+    super(message);
+    this.status = status;
+  }
+}
 
 export function getOfflineQueue() {
   try {
@@ -23,13 +61,17 @@ function pushOfflineQueue(action) {
 export async function apiGet(path) {
   const cacheKey = CACHE_PREFIX + path;
   try {
-    const res = await fetch(path);
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const res = await fetch(path, { headers: authHeaders() });
+    checkAuth(res);
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      throw new HttpError(body.detail || `HTTP ${res.status}`, res.status);
+    }
     const data = await res.json();
     localStorage.setItem(cacheKey, JSON.stringify(data));
     return { data, fromCache: false };
   } catch (err) {
-    const cached = localStorage.getItem(cacheKey);
+    const cached = err instanceof HttpError ? null : localStorage.getItem(cacheKey);
     if (cached) {
       return { data: JSON.parse(cached), fromCache: true };
     }
@@ -41,12 +83,16 @@ export async function apiPost(path, body, offlineAction = null) {
   try {
     const res = await fetch(path, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify(body),
     });
+    checkAuth(res);
     const data = await res.json();
     if (!res.ok) {
-      throw new Error(data.detail || `HTTP ${res.status}`);
+      const detail = Array.isArray(data.detail)
+        ? data.detail.map((d) => `${(d.loc || []).slice(-1)[0]}: ${d.msg}`).join('; ')
+        : data.detail;
+      throw new HttpError(detail || `HTTP ${res.status}`, res.status);
     }
     return { data, queued: false };
   } catch (err) {
@@ -54,6 +100,7 @@ export async function apiPost(path, body, offlineAction = null) {
       const count = pushOfflineQueue(offlineAction);
       return { data: { queued: true, queueLength: count }, queued: true };
     }
+    if (err instanceof HttpError) throw err;
     if (offlineAction && err instanceof TypeError) {
       const count = pushOfflineQueue(offlineAction);
       return { data: { queued: true, queueLength: count }, queued: true };
@@ -67,7 +114,7 @@ export async function flushOfflineQueue(shopId = 1) {
   if (queue.length === 0) return { synced_count: 0 };
   const res = await fetch('/api/sync', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: authHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({ shop_id: shopId, actions: queue }),
   });
   if (!res.ok) throw new Error('Sync failed');
@@ -87,4 +134,12 @@ export async function flushOfflineQueue(shopId = 1) {
     localStorage.setItem(FAILED_KEY, JSON.stringify([...prevFailed, ...failedActions]));
   }
   return { ...data, failed_count: failed.length, failed_errors: failed.map((f) => f.error) };
+}
+
+export async function apiDelete(path) {
+  const res = await fetch(path, { method: 'DELETE', headers: authHeaders() });
+  checkAuth(res);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+  return data;
 }

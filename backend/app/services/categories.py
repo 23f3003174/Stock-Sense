@@ -77,9 +77,9 @@ _KEYWORD_RULES: list[tuple[str, list[str]]] = [
     ("Edible Oil", ["oil", "ghee", "vanaspati"]),
     ("Dairy", ["milk", "curd", "dahi", "paneer", "butter", "cheese"]),
     ("Beverages", ["tea", "chai", "coffee", "juice", "cold drink", "soda"]),
-    ("Leafy Vegetables", ["palak", "spinach", "methi", "dhaniya", "coriander", "sarson", "lettuce"]),
-    ("Fruits", ["banana", "apple", "mango", "orange", "papaya", "grapes", "guava"]),
-    ("Vegetables", ["onion", "potato", "tomato", "cauliflower", "cabbage", "brinjal", "chilli", "bhindi", "carrot"]),
+    ("Leafy Vegetables", ["palak", "spinach", "methi", "dhaniya", "coriander", "sarson", "lettuce", "saag", "bathua", "pudina", "mint", "hara dhaniya"]),
+    ("Fruits", ["banana", "apple", "mango", "orange", "papaya", "grapes", "guava", "kela", "seb", "aam", "santra", "papita", "angoor", "amrood", "anar", "pomegranate", "tarbooz", "watermelon", "kharbooja", "chiku"]),
+    ("Vegetables", ["onion", "potato", "tomato", "cauliflower", "cabbage", "brinjal", "chilli", "bhindi", "carrot", "tamatar", "pyaz", "pyaaz", "aloo", "aaloo", "gobhi", "gobi", "baingan", "mirch", "gajar", "lauki", "tinda", "karela", "kheera", "cucumber", "shimla mirch", "capsicum", "adrak", "ginger", "lahsun", "garlic", "nimbu", "lemon", "matar", "peas", "mooli", "radish", "kaddu", "pumpkin", "turai", "arbi", "shakarkandi", "beans"]),
 ]
 
 # Old dosage-form categories used before this change, and their fallback when the
@@ -170,6 +170,24 @@ def resolve_category(name: str, given: str | None) -> str:
     if guessed != GENERAL:
         return guessed
     return LEGACY_FORM_CATEGORIES.get(value, GENERAL)
+
+
+_DEFAULT_SHELF_LIFE_DAYS = {
+    "Leafy Vegetables": 2,
+    "Vegetables": 5,
+    "Fruits": 5,
+    "Dairy": 3,
+    "Grains": 180,
+    "Pulses": 180,
+    "Edible Oil": 270,
+    "Snacks & Packaged Food": 120,
+    "Beverages": 180,
+}
+
+
+def default_shelf_life_days(category: str) -> int:
+    """Typical shelf life for goods without a printed expiry (fresh produce, loose staples)."""
+    return _DEFAULT_SHELF_LIFE_DAYS.get(category, 30)
 
 
 def insert_default_weather_rules(conn: sqlite3.Connection) -> None:

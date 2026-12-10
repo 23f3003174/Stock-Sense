@@ -17,6 +17,19 @@ from app.services.inventory import add_product_batch, record_sale
 from app.services.voice_ocr import parse_bill_text, parse_voice_transcript
 
 
+from contextlib import contextmanager
+
+
+@contextmanager
+def logged_in_client():
+    """Test client logged in as the demo shop owner (shop 1)."""
+    with TestClient(app) as client:
+        res = client.post("/api/auth/login", json={"phone": "+919829012345", "pin": "1234"})
+        assert res.status_code == 200, res.text
+        client.headers["Authorization"] = f"Bearer {res.json()['token']}"
+        yield client
+
+
 @pytest.fixture()
 def isolated_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     db_file = tmp_path / "test_stocksaathi.db"
@@ -167,7 +180,7 @@ def test_forecasting_shelf_life_cap_and_api_flow(isolated_db: Path):
         curd = next(s for s in fc["suggestions"] if s["product_name"] == "Fresh Curd Cup")
         assert curd["suggested_qty"] == 0
 
-    with TestClient(app) as client:
+    with logged_in_client() as client:
         assert client.get("/health").status_code == 200
         dash = client.get("/api/dashboard/1").json()
         assert dash["actions"]["return_count"] >= 5
@@ -225,7 +238,7 @@ def test_forecasting_shelf_life_cap_and_api_flow(isolated_db: Path):
 
 
 def test_sync_rolls_back_a_failed_action_without_losing_the_others(isolated_db: Path):
-    with TestClient(app) as client:
+    with logged_in_client() as client:
         before = client.get("/api/inventory/1").json()["items"]
         before_total = sum(i["qty"] for i in before)
         some_pid = before[0]["product_id"]
@@ -247,15 +260,47 @@ def test_sync_rolls_back_a_failed_action_without_losing_the_others(isolated_db: 
         assert after_total == before_total  # the failed sale left no partial deduction behind
 
 
-def test_new_user_is_sent_to_setup_not_to_another_shop(isolated_db: Path):
+def test_new_owner_registers_and_cannot_see_other_shops(isolated_db: Path):
     with TestClient(app) as client:
-        res = client.post("/api/auth/verify-otp", json={"phone": "+919999900000", "otp": "1234"}).json()
-        assert res["shop_id"] is None
-        assert res["needs_setup"] is True
+        res = client.post("/api/auth/register", json={
+            "phone": "99999 00000", "pin": "4321", "owner_name": "Sita", "shop_name": "Sita Sabzi",
+            "shop_type": "vendor",
+        })
+        assert res.status_code == 200, res.text
+        body = res.json()
+        assert body["shop_id"] != 1
+        h = {"Authorization": f"Bearer {body['token']}"}
+        # Own shop works, the demo shop is refused
+        assert client.get(f"/api/dashboard/{body['shop_id']}", headers=h).status_code == 200
+        assert client.get("/api/dashboard/1", headers=h).status_code == 403
+        assert client.get("/api/inventory/1", headers=h).status_code == 403
+        # Writes always go to the caller's own shop, whatever shop_id the body says
+        r = client.post("/api/inventory/batch", headers=h, json={
+            "shop_id": 1, "product_name": "Palak", "qty": 10, "unit": "kg", "purchase_price": 20,
+        })
+        assert r.status_code == 200, r.text
+        with db_session(isolated_db) as conn:
+            row = conn.execute("SELECT shop_id, category FROM products WHERE name = 'Palak'").fetchone()
+            assert row["shop_id"] == body["shop_id"]
+            assert row["category"] == "Leafy Vegetables"  # no expiry needed for vegetables
+        # No token -> 401; same phone can't register twice; wrong PIN refused
+        assert client.get(f"/api/dashboard/{body['shop_id']}").status_code == 401
+        assert client.post("/api/auth/register", json={
+            "phone": "+919999900000", "pin": "1111", "owner_name": "X", "shop_name": "Y"}).status_code == 409
+        assert client.post("/api/auth/login", json={"phone": "9999900000", "pin": "0000"}).status_code == 401
+        ok = client.post("/api/auth/login", json={"phone": "9999900000", "pin": "4321"}).json()
+        assert ok["shop_id"] == body["shop_id"]
+
+
+def test_medicine_still_needs_expiry(isolated_db: Path):
+    with logged_in_client() as client:
+        r = client.post("/api/inventory/batch", json={"product_name": "Dolo 650", "qty": 5, "purchase_price": 20})
+        assert r.status_code == 400
+        assert "Expiry" in r.json()["detail"]
 
 
 def test_bill_confirm_rejects_bad_expiry_without_partial_import(isolated_db: Path):
-    with TestClient(app) as client:
+    with logged_in_client() as client:
         before = len(client.get("/api/inventory/1").json()["items"])
         res = client.post("/api/bill/confirm", json={
             "shop_id": 1,
@@ -286,7 +331,7 @@ def test_dead_stock_ignores_products_selling_from_a_sold_out_batch(isolated_db: 
 
 
 def test_return_claim_only_accepts_this_suppliers_batches(isolated_db: Path):
-    with TestClient(app) as client:
+    with logged_in_client() as client:
         exp = client.get("/api/expiry/1").json()
         groups = exp["return_by_supplier"]
         assert len(groups) >= 2
@@ -298,9 +343,10 @@ def test_return_claim_only_accepts_this_suppliers_batches(isolated_db: Path):
 
 
 def test_delete_shop_data_erases_shop_and_owner(isolated_db: Path):
-    with TestClient(app) as client:
+    with logged_in_client() as client:
         assert client.delete("/api/shop/1/data").json()["deleted"] is True
-        assert client.get("/api/shop/1").status_code == 404
+        # The owner and their login sessions are gone too
+        assert client.get("/api/shop/1").status_code == 401
     with db_session(isolated_db) as conn:
         assert conn.execute("SELECT COUNT(*) FROM products WHERE shop_id = 1").fetchone()[0] == 0
         assert conn.execute("SELECT COUNT(*) FROM suppliers WHERE shop_id = 1").fetchone()[0] == 0
@@ -362,7 +408,7 @@ def test_existing_database_is_upgraded_to_use_based_categories(isolated_db: Path
 
 
 def test_new_product_from_voice_gets_a_use_based_category(isolated_db: Path):
-    with TestClient(app) as client:
+    with logged_in_client() as client:
         vp = client.post("/api/voice/parse", json={
             "shop_id": 1, "transcript": "Crocin Advance, 10 patte, batch CR01, expiry 05/2028, rate 20",
         }).json()
@@ -388,3 +434,65 @@ def test_voice_matcher_ignores_quantities_units_and_forms(isolated_db: Path):
         # Real matches still work
         assert match("Dolo 650 2 patte becha")[0] == "Dolo 650"
         assert match("Benadryl syrup 2 bottle")[0] == "Benadryl Syrup 100ml"
+
+
+def test_loss_analysis_finds_wastage_stockouts_and_returns(isolated_db: Path):
+    from app.schemas import UnmetRequestCreate, WastageCreate
+    from app.services.insights import analyze_shop
+    from app.services.inventory import record_unmet_request, record_wastage
+
+    today = date(2026, 12, 10)
+    with db_session(isolated_db) as conn:
+        base = analyze_shop(conn, 1, days=30, today=today)
+        types = {i["type"]: i for i in base["issues"]}
+        # Seeded shop: expired stock inside the return window, and a batch past it
+        assert types["returnable"]["value"] > 0 and types["returnable"]["kind"] == "recoverable"
+        assert types["expired_lost"]["value"] > 0
+        # Expired stock is not counted again as dead stock
+        dead_names = {x["name"] for x in types.get("dead_stock", {"items": []})["items"]}
+        returnable_names = {x["name"] for x in types["returnable"]["items"]}
+        assert not (dead_names & returnable_names)
+        assert base["summary"]["revenue"] > 0 and base["summary"]["gross_margin_pct"] is not None
+
+        # Throw away 4 strips of Paracetamol and record that customers asked for Crocin
+        pid = conn.execute("SELECT id FROM products WHERE name = 'Paracetamol 650'").fetchone()[0]
+        w = record_wastage(conn, WastageCreate(shop_id=1, product_id=pid, qty=4, reason="damaged"), today=today)
+        assert w["value"] > 0
+        record_unmet_request(conn, UnmetRequestCreate(shop_id=1, item_text="Crocin"))
+        after = analyze_shop(conn, 1, days=30, today=today)
+        types = {i["type"]: i for i in after["issues"]}
+        assert types["wastage"]["value"] == round(w["value"])
+        assert after["summary"]["money_lost"] == base["summary"]["money_lost"] + round(w["value"])
+        assert any(x["name"] == "Crocin" for x in types["stockouts"]["items"])
+        assert after["top_actions"], "owner always gets a first action"
+
+
+def test_wastage_cannot_exceed_stock_and_api_works(isolated_db: Path):
+    with logged_in_client() as client:
+        pid = client.get("/api/inventory/1").json()["items"][0]["product_id"]
+        assert client.post("/api/wastage", json={"product_id": pid, "qty": 100000}).status_code == 400
+        r = client.post("/api/wastage", json={"product_id": pid, "qty": 1, "reason": "spoiled"})
+        assert r.status_code == 200, r.text
+        assert client.get("/api/wastage/1").json()["total_value"] > 0
+        health = client.get("/api/insights/1").json()
+        assert any(i["type"] == "wastage" for i in health["issues"])
+        assert client.get("/api/dashboard/1").json()["health"]["money_lost"] > 0
+
+
+def test_vendor_voice_entry_without_expiry(isolated_db: Path):
+    with TestClient(app) as client:
+        reg = client.post("/api/auth/register", json={
+            "phone": "9876500000", "pin": "2468", "owner_name": "Raju", "shop_name": "Raju Sabzi", "shop_type": "vendor",
+        }).json()
+        h = {"Authorization": f"Bearer {reg['token']}"}
+        vp = client.post("/api/voice/parse", headers=h, json={"transcript": "das kilo pyaz 22 rupaye"}).json()
+        ex = vp["extracted"]
+        assert (ex["product_name"], ex["qty"], ex["unit"], ex["purchase_price"]) == ("pyaz", 10.0, "kg", 22.0)
+        assert ex["category"] == "Vegetables" and ex["supplier_name"] == "Mandi"
+        r = client.post("/api/inventory/batch", headers=h, json={
+            "product_name": ex["product_name"], "category": ex["category"], "qty": ex["qty"], "unit": "kg",
+            "purchase_price": ex["purchase_price"], "supplier_name": ex["supplier_name"],
+        })
+        assert r.status_code == 200, r.text
+        sale = client.post("/api/voice/parse", headers=h, json={"transcript": "3 kilo pyaz becha"}).json()
+        assert sale["intent"] == "record_sale" and sale["extracted"]["product_name"].lower() == "pyaz"

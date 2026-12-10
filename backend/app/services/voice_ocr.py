@@ -135,6 +135,24 @@ def _extract_number_before_unit(text: str) -> tuple[float | None, str | None]:
     return None, None
 
 
+_NAME_NOISE_WORDS = (
+    r"add|becha|bech|bechi|beche|sold|sale|stock|rate|batch|expiry|exp|kitna|kitni|kitne|bacha|bachi|"
+    r"bache|hai|hain|kya|how|much|available|rupaye|rupees|rs|liya|liye|kharida|aaya|diya|se|from"
+)
+
+
+def _clean_product_name(text: str) -> str:
+    """'5 kilo Tamatar becha' -> 'Tamatar'; 'Palak kitna bacha hai?' -> 'Palak'."""
+    unit_pattern = "|".join(sorted((re.escape(u) for u in UNIT_ALIASES), key=len, reverse=True))
+    hindi_nums = "|".join(sorted(HINDI_NUMBERS, key=len, reverse=True))
+    t = re.sub(r"(?:rate|price|rs\.?|₹)\s*\d+(?:\.\d+)?|\d+(?:\.\d+)?\s*(?:rupaye|rupees|rs)\b", " ", text, flags=re.IGNORECASE)
+    t = re.sub(rf"\b(\d+(?:\.\d+)?|{hindi_nums})\s*({unit_pattern})\b", " ", t, flags=re.IGNORECASE)
+    t = re.sub(rf"\b({_NAME_NOISE_WORDS})\b", " ", t, flags=re.IGNORECASE)
+    t = re.sub(r"(?<![A-Za-z])\d+(?:\.\d+)?(?![A-Za-z])", " ", t) if not re.search(r"[A-Za-z]+\s*\d+\b", t) else t
+    t = re.sub(r"[?.!:]", " ", t)
+    return re.sub(r"\s+", " ", t).strip(" ,-")
+
+
 def parse_voice_transcript(
     conn: sqlite3.Connection,
     shop_id: int,
@@ -184,8 +202,11 @@ def parse_voice_transcript(
     if pm:
         price = float(pm.group(1) or pm.group(2))
 
-    # Extract supplier
-    supplier_name = "Gupta Pharma Distributors"
+    # Extract supplier (default: the shop's first supplier, e.g. "Primary Distributor")
+    first_sup = conn.execute(
+        "SELECT name FROM suppliers WHERE shop_id = ? ORDER BY id LIMIT 1", (shop_id,)
+    ).fetchone()
+    supplier_name = first_sup["name"] if first_sup else ""
     sm = re.search(r"(?:from|supplier|se)\s+([A-Za-z0-9 &]+?)(?:,|$)", raw, re.IGNORECASE)
     if sm:
         supplier_name = sm.group(1).strip()
@@ -198,8 +219,7 @@ def parse_voice_transcript(
         product_name = matched_product["name"]
         unit = unit or matched_product["unit"]
     else:
-        first_chunk = raw.split(",")[0].strip()
-        product_name = re.sub(r"\b(add|becha|sold|stock|rate|batch|expiry)\b", "", first_chunk, flags=re.IGNORECASE).strip() or raw
+        product_name = _clean_product_name(raw.split(",")[0]) or _clean_product_name(raw) or raw
 
     # Handle stock query directly for convenience
     stock_answer = None
