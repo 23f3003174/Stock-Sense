@@ -1,0 +1,224 @@
+from __future__ import annotations
+
+import os
+from datetime import date, timedelta
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.db import db_session, init_db
+from app.main import app
+from app.schemas import ProductBatchCreate, SaleCreateRequest, SaleLineItem
+from app.seed import seed_database
+from app.services.expiry import classify_batch, get_expiry_summary, parse_expiry_date
+from app.services.forecasting import generate_buy_suggestions
+from app.services.inventory import add_product_batch, record_sale
+from app.services.voice_ocr import parse_bill_text, parse_voice_transcript
+
+
+@pytest.fixture()
+def isolated_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    db_file = tmp_path / "test_stocksaathi.db"
+    monkeypatch.setenv("STOCKSAATHI_DB_PATH", str(db_file))
+    with db_session(db_file) as conn:
+        init_db(conn)
+        seed_database(conn, reference_date=date(2026, 12, 10))
+    return db_file
+
+
+def test_parse_expiry_month_only_and_leap_years():
+    # Month-only resolves to last day of month
+    assert parse_expiry_date("03/2027") == date(2027, 3, 31)
+    assert parse_expiry_date("March 2027") == date(2027, 3, 31)
+    assert parse_expiry_date("2027-03") == date(2027, 3, 31)
+    # Leap year vs non-leap year February
+    assert parse_expiry_date("02/2028") == date(2028, 2, 29)
+    assert parse_expiry_date("02/2027") == date(2027, 2, 28)
+
+
+def test_expiry_and_return_window_classification():
+    today = date(2026, 12, 10)
+    # Expired 78 days ago, 90-day return window -> 12 days left to return
+    c_ret = classify_batch(today - timedelta(days=78), 90, today)
+    assert c_ret["status"] == "RETURN_NOW"
+    assert c_ret["days_to_deadline"] == 12
+
+    # Expired 95 days ago, 90-day return window -> LOST
+    c_lost = classify_batch(today - timedelta(days=95), 90, today)
+    assert c_lost["status"] == "LOST"
+
+    # Expiring in 22 days -> EXPIRING_SOON
+    c_soon = classify_batch(today + timedelta(days=22), 90, today)
+    assert c_soon["status"] == "EXPIRING_SOON"
+
+    # Expiring in 84 days -> WATCH
+    c_watch = classify_batch(today + timedelta(days=84), 90, today)
+    assert c_watch["status"] == "WATCH"
+
+
+def test_fefo_sale_deduction_and_stock_out_logging(isolated_db: Path):
+    with db_session(isolated_db) as conn:
+        # Add two batches of a new product with different expiry dates
+        b1 = add_product_batch(
+            conn,
+            ProductBatchCreate(
+                shop_id=1,
+                product_name="Test Amoxycillin 500",
+                category="Tablets",
+                unit="strip",
+                batch_no="EARLY1",
+                expiry_date="2027-01-15",
+                qty=3,
+                purchase_price=40,
+                mrp=55,
+            ),
+            today=date(2026, 12, 10),
+        )
+        add_product_batch(
+            conn,
+            ProductBatchCreate(
+                shop_id=1,
+                product_name="Test Amoxycillin 500",
+                category="Tablets",
+                unit="strip",
+                batch_no="LATE2",
+                expiry_date="2027-09-30",
+                qty=5,
+                purchase_price=40,
+                mrp=55,
+            ),
+            today=date(2026, 12, 10),
+        )
+
+        # Sell 4 strips -> should drain EARLY1 (3) first, then 1 from LATE2
+        res = record_sale(
+            conn,
+            SaleCreateRequest(shop_id=1, items=[SaleLineItem(product_id=b1["product_id"], qty=4)]),
+            today=date(2026, 12, 10),
+        )
+        assert res["deductions"][0]["batch_no"] == "EARLY1"
+        assert res["deductions"][0]["deducted_qty"] == 3
+        assert res["deductions"][1]["batch_no"] == "LATE2"
+        assert res["deductions"][1]["deducted_qty"] == 1
+        assert res["stock_outs_triggered"] == []
+
+        # Sell remaining 4 strips -> triggers automatic StockOut logging
+        res2 = record_sale(
+            conn,
+            SaleCreateRequest(shop_id=1, items=[SaleLineItem(product_id=b1["product_id"], qty=4)]),
+            today=date(2026, 12, 10),
+        )
+        assert b1["product_id"] in res2["stock_outs_triggered"]
+
+
+def test_voice_and_bill_ocr_parsers(isolated_db: Path):
+    with db_session(isolated_db) as conn:
+        parsed = parse_voice_transcript(
+            conn,
+            1,
+            "Dolo 650, das patte, batch AB123, expiry March 2027, rate 28 rupaye",
+        )
+        assert parsed["intent"] == "add_stock"
+        assert parsed["extracted"]["product_name"] == "Dolo 650"
+        assert parsed["extracted"]["qty"] == 10.0
+        assert parsed["extracted"]["unit"] == "strip"
+        assert parsed["extracted"]["batch_no"] == "AB123"
+        assert parsed["extracted"]["expiry_date"] == "2027-03-31"
+        assert parsed["extracted"]["purchase_price"] == 28.0
+        assert parsed["requires_confirmation"] is True
+
+        sale_parsed = parse_voice_transcript(conn, 1, "2 Dolo 650 becha")
+        assert sale_parsed["intent"] == "record_sale"
+        assert sale_parsed["extracted"]["qty"] == 2.0
+
+        bill_raw = (
+            "GUPTA PHARMA DISTRIBUTORS\n"
+            "INV 4471 · 08/12/2026\n"
+            "DOLO 650 15S  B:AB123 03/27  10  28.00\n"
+            "ORS POWDER    B:OR882 11/27  24  16.50\n"
+        )
+        bill = parse_bill_text(conn, 1, bill_raw)
+        assert bill["invoice_no"] == "4471"
+        assert len(bill["items"]) == 2
+        assert bill["items"][0]["batch_no"] == "AB123"
+        assert bill["items"][1]["qty"] == 24.0
+
+
+def test_forecasting_shelf_life_cap_and_api_flow(isolated_db: Path):
+    with db_session(isolated_db) as conn:
+        # Short shelf-life item shouldn't suggest buying more than sellable before expiry
+        add_product_batch(
+            conn,
+            ProductBatchCreate(
+                shop_id=1,
+                product_name="Fresh Curd Cup",
+                category="Dairy",
+                unit="cup",
+                batch_no="CD01",
+                expiry_date="2026-12-28",
+                qty=2,
+                purchase_price=15,
+                shelf_life_days=4,
+            ),
+            today=date(2026, 12, 10),
+        )
+        fc = generate_buy_suggestions(conn, 1, horizon_days=7, today=date(2026, 12, 10))
+        curd = next(s for s in fc["suggestions"] if s["product_name"] == "Fresh Curd Cup")
+        assert curd["suggested_qty"] == 0
+
+    with TestClient(app) as client:
+        assert client.get("/health").status_code == 200
+        dash = client.get("/api/dashboard/1").json()
+        assert dash["actions"]["return_count"] >= 5
+        assert dash["stats"]["total_units"] > 0
+
+        exp = client.get("/api/expiry/1").json()
+        assert exp["returnable_value"] == 2340.0
+        assert exp["lost_value"] == 310.0
+
+        prices = client.get("/api/prices?category=Vegetables").json()
+        assert len(prices["items"]) >= 5
+
+        # Voice -> confirm -> add batch flow
+        vp = client.post("/api/voice/parse", json={"shop_id": 1, "transcript": "Dolo 650, bees patte, batch XY99, expiry 04/2028, rate 27"}).json()
+        assert vp["extracted"]["qty"] == 20.0
+        assert vp["extracted"]["batch_no"] == "XY99"
+
+        # Bill parse -> confirm
+        bp = client.post("/api/bill/parse", json={
+            "shop_id": 1,
+            "raw_text": "GUPTA PHARMA\nINV 9001\nDOLO 650 15S B:DL99 05/28 12 27.50",
+        }).json()
+        assert bp["invoice_no"] == "9001"
+        bc = client.post("/api/bill/confirm", json={
+            "shop_id": 1,
+            "supplier_name": bp["supplier_name"],
+            "invoice_no": bp["invoice_no"],
+            "items": bp["items"],
+        }).json()
+        assert bc["added_count"] == 1
+
+        # Weather & forecast & suggestion action
+        wt = client.get("/api/weather/1").json()
+        assert len(wt["days"]) == 7
+        assert len(wt["triggered_tips"]) >= 1
+
+        fc_api = client.get("/api/forecast/1").json()
+        first_sug = next(s for s in fc_api["suggestions"] if s["suggested_qty"] > 0)
+        act = client.post(f"/api/forecast/suggestion/{first_sug['suggestion_id']}/action", json={"status": "accepted"}).json()
+        assert act["status"] == "accepted"
+
+        # Offline sync batch & DPDP export
+        sync_res = client.post("/api/sync", json={
+            "shop_id": 1,
+            "actions": [
+                {"client_id": "c1", "action_type": "unmet_request", "payload": {"item_text": "N95 Mask"}}
+            ],
+        }).json()
+        assert sync_res["synced_count"] == 1
+
+        exp_data = client.get("/api/shop/1/export").json()
+        assert exp_data["shop"]["name"] == "Sharma Medical Store"
+        assert len(exp_data["products"]) >= 13
+

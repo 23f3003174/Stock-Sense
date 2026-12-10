@@ -1,0 +1,281 @@
+from __future__ import annotations
+
+import difflib
+import re
+import sqlite3
+from datetime import date
+from typing import Any
+
+from app.services.expiry import parse_expiry_date
+
+HINDI_NUMBERS = {
+    "ek": 1, "one": 1,
+    "do": 2, "two": 2,
+    "teen": 3, "three": 3,
+    "char": 4, "chaar": 4, "four": 4,
+    "paanch": 5, "panch": 5, "five": 5,
+    "chhe": 6, "che": 6, "six": 6,
+    "saat": 7, "seven": 7,
+    "aath": 8, "eight": 8,
+    "nau": 9, "nine": 9,
+    "das": 10, "ten": 10,
+    "gyarah": 11, "barah": 12, "pandrah": 15, "bees": 20,
+    "pachees": 25, "tees": 30, "chalis": 40, "pachas": 50, "sau": 100,
+}
+
+UNIT_ALIASES = {
+    "patte": "strip", "patta": "strip", "strip": "strip", "strips": "strip",
+    "bottle": "bottle", "bottles": "bottle", "shishi": "bottle",
+    "sachet": "sachet", "sachets": "sachet", "pudiya": "sachet",
+    "vial": "vial", "vials": "vial",
+    "tube": "tube", "tubes": "tube",
+    "tablet": "tablet", "tablets": "tablet", "goli": "tablet",
+    "kg": "kg", "kilo": "kg",
+    "packet": "packet", "pack": "packet", "dabba": "box", "box": "box",
+}
+
+MONTH_NAMES_RE = (
+    r"jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|"
+    r"jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?"
+)
+
+
+def fuzzy_match_product(
+    conn: sqlite3.Connection,
+    shop_id: int,
+    text: str,
+) -> tuple[dict[str, Any] | None, float]:
+    rows = conn.execute(
+        "SELECT id, name, category, unit, mrp FROM products WHERE shop_id = ?",
+        (shop_id,),
+    ).fetchall()
+    if not rows:
+        return None, 0.0
+
+    q = text.lower().strip()
+    best_row: sqlite3.Row | None = None
+    best_score = 0.0
+
+    for row in rows:
+        pname = row["name"].lower()
+        if pname in q:
+            score = 0.98
+        else:
+            q_tokens = [t for t in re.split(r"[\s,]+", q) if len(t) >= 2]
+            p_tokens = [t for t in re.split(r"[\s,]+", pname) if len(t) >= 2]
+            overlap = sum(1 for pt in p_tokens if any(pt == qt or pt in qt for qt in q_tokens))
+            token_score = overlap / max(len(p_tokens), 1)
+            seq_score = difflib.SequenceMatcher(None, pname, q[: len(pname) + 8]).ratio()
+            score = max(token_score * 0.95, seq_score)
+
+        if score > best_score:
+            best_score = score
+            best_row = row
+
+    if best_row and best_score >= 0.45:
+        return dict(best_row), round(best_score, 2)
+    return None, round(best_score, 2)
+
+
+def _extract_number_before_unit(text: str) -> tuple[float | None, str | None]:
+    unit_pattern = "|".join(sorted(UNIT_ALIASES.keys(), key=len, reverse=True))
+    m = re.search(rf"\b(\d+(?:\.\d+)?)\s*({unit_pattern})\b", text, re.IGNORECASE)
+    if m:
+        return float(m.group(1)), UNIT_ALIASES[m.group(2).lower()]
+
+    num_words = "|".join(HINDI_NUMBERS.keys())
+    m2 = re.search(rf"\b({num_words})\s*({unit_pattern})\b", text, re.IGNORECASE)
+    if m2:
+        return float(HINDI_NUMBERS[m2.group(1).lower()]), UNIT_ALIASES[m2.group(2).lower()]
+
+    # Fallback: standalone quantity after comma or at start ("2 Dolo")
+    m3 = re.search(rf"(?:^|,)\s*(\d+(?:\.\d+)?)\b", text)
+    if m3:
+        return float(m3.group(1)), None
+
+    m4 = re.search(rf"\b({num_words})\b", text, re.IGNORECASE)
+    if m4:
+        return float(HINDI_NUMBERS[m4.group(1).lower()]), None
+
+    return None, None
+
+
+def parse_voice_transcript(
+    conn: sqlite3.Connection,
+    shop_id: int,
+    transcript: str,
+) -> dict[str, Any]:
+    """Parse Hindi/Hinglish/English stock, sale, or query voice commands into editable JSON."""
+    raw = transcript.strip()
+    lower = raw.lower()
+
+    # Detect intent
+    if any(w in lower for w in ("kitna", "bacha", "kya hai", "how much", "stock check", "available")):
+        intent = "stock_query"
+    elif any(w in lower for w in ("becha", "bech", "sale", "sold", "bik", "diya")):
+        intent = "record_sale"
+    else:
+        intent = "add_stock"
+
+    matched_product, match_score = fuzzy_match_product(conn, shop_id, raw)
+
+    # Extract batch
+    batch_no = ""
+    bm = re.search(r"\bbatch\s*(?:no\.?|number)?\s*[:#-]?\s*([A-Za-z0-9-]+)", raw, re.IGNORECASE)
+    if bm:
+        batch_no = bm.group(1).upper()
+
+    # Extract expiry
+    expiry_iso = ""
+    expiry_display = ""
+    em_month = re.search(rf"\b(?:exp(?:iry)?\s*)?({MONTH_NAMES_RE})\s+(\d{{2,4}})\b", raw, re.IGNORECASE)
+    em_slash = re.search(r"\b(?:exp(?:iry)?\s*)?(\d{1,2}[/-]\d{2,4})\b", raw, re.IGNORECASE)
+    if em_month:
+        expiry_display = f"{em_month.group(1)} {em_month.group(2)}"
+        try:
+            expiry_iso = parse_expiry_date(expiry_display).isoformat()
+        except ValueError:
+            expiry_iso = ""
+    elif em_slash:
+        expiry_display = em_slash.group(1)
+        try:
+            expiry_iso = parse_expiry_date(expiry_display).isoformat()
+        except ValueError:
+            expiry_iso = ""
+
+    # Extract price / rate
+    price: float | None = None
+    pm = re.search(r"(?:rate|price|rs\.?|₹)\s*(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)\s*(?:rupaye|rupees|rs)\b", lower)
+    if pm:
+        price = float(pm.group(1) or pm.group(2))
+
+    # Extract supplier
+    supplier_name = "Gupta Pharma Distributors"
+    sm = re.search(r"(?:from|supplier|se)\s+([A-Za-z0-9 &]+?)(?:,|$)", raw, re.IGNORECASE)
+    if sm:
+        supplier_name = sm.group(1).strip()
+
+    # Extract qty + unit
+    qty, unit = _extract_number_before_unit(raw)
+
+    # Product name fallback if no catalogue match
+    if matched_product:
+        product_name = matched_product["name"]
+        unit = unit or matched_product["unit"]
+    else:
+        first_chunk = raw.split(",")[0].strip()
+        product_name = re.sub(r"\b(add|becha|sold|stock|rate|batch|expiry)\b", "", first_chunk, flags=re.IGNORECASE).strip() or raw
+
+    # Handle stock query directly for convenience
+    stock_answer = None
+    if intent == "stock_query" and matched_product:
+        row = conn.execute(
+            "SELECT COALESCE(SUM(qty), 0) AS total_qty FROM batches WHERE product_id = ? AND qty > 0",
+            (matched_product["id"],),
+        ).fetchone()
+        total_qty = float(row["total_qty"]) if row else 0.0
+        stock_answer = f"{matched_product['name']}: {total_qty:g} {matched_product['unit']} in stock"
+
+    low_confidence: list[str] = []
+    if match_score < 0.75:
+        low_confidence.append("product_name")
+    if intent == "add_stock":
+        if not batch_no:
+            low_confidence.append("batch_no")
+        if not expiry_iso:
+            low_confidence.append("expiry_date")
+        if price is None:
+            low_confidence.append("purchase_price")
+    if qty is None:
+        low_confidence.append("qty")
+
+    return {
+        "intent": intent,
+        "transcript": raw,
+        "matched_product_id": matched_product["id"] if matched_product else None,
+        "match_score": match_score,
+        "extracted": {
+            "product_name": product_name,
+            "category": matched_product["category"] if matched_product else "Tablets",
+            "qty": qty if qty is not None else 1.0,
+            "unit": unit or "strip",
+            "batch_no": batch_no,
+            "expiry_date": expiry_iso or expiry_display,
+            "purchase_price": price if price is not None else 0.0,
+            "supplier_name": supplier_name,
+        },
+        "low_confidence_fields": low_confidence,
+        "requires_confirmation": True,
+        "stock_answer": stock_answer,
+    }
+
+
+def parse_bill_text(
+    conn: sqlite3.Connection,
+    shop_id: int,
+    raw_text: str,
+) -> dict[str, Any]:
+    """Parse OCR text from a distributor purchase bill into editable line items."""
+    lines = [ln.strip() for ln in raw_text.splitlines() if ln.strip()]
+    supplier_name = lines[0].title() if lines else "Gupta Pharma Distributors"
+    invoice_no = ""
+    invoice_date = date.today().isoformat()
+
+    for ln in lines[:4]:
+        inv_m = re.search(r"INV(?:OICE)?\s*[:#-]?\s*([A-Za-z0-9-]+)", ln, re.IGNORECASE)
+        if inv_m:
+            invoice_no = inv_m.group(1)
+        dt_m = re.search(r"(\d{2}[/-]\d{2}[/-]\d{2,4})", ln)
+        if dt_m:
+            try:
+                invoice_date = parse_expiry_date(dt_m.group(1)).isoformat()
+            except ValueError:
+                pass
+
+    items: list[dict[str, Any]] = []
+    # Match lines like: DOLO 650 15S  B:AB123 03/27  10  28.00
+    line_re = re.compile(
+        r"^(?P<name>.+?)\s+B:(?P<batch>[A-Za-z0-9-]+)\s+(?P<exp>\d{1,2}[/-]\d{2,4})\s+(?P<qty>\d+(?:\.\d+)?)(?:\s+(?P<rate>\d+(?:\.\d+)?))?$",
+        re.IGNORECASE,
+    )
+    for ln in lines:
+        if ln.startswith("---") or "TOTAL" in ln.upper() or "INV" in ln.upper():
+            continue
+        m = line_re.match(ln)
+        if not m:
+            continue
+        raw_name = m.group("name").strip()
+        batch_no = m.group("batch").upper()
+        exp_raw = m.group("exp")
+        qty = float(m.group("qty"))
+        rate = float(m.group("rate")) if m.group("rate") else 0.0
+
+        matched, score = fuzzy_match_product(conn, shop_id, raw_name)
+        try:
+            exp_iso = parse_expiry_date(exp_raw).isoformat()
+        except ValueError:
+            exp_iso = exp_raw
+
+        needs_review = score < 0.7 or len(batch_no) < 4 or rate == 0.0
+        items.append(
+            {
+                "product_name": matched["name"] if matched else raw_name.title(),
+                "matched_product_id": matched["id"] if matched else None,
+                "category": matched["category"] if matched else "Tablets",
+                "unit": matched["unit"] if matched else "strip",
+                "batch_no": batch_no,
+                "expiry_date": exp_iso,
+                "qty": qty,
+                "purchase_price": rate if rate > 0 else (round(float(matched["mrp"]) * 0.8, 2) if matched else 0.0),
+                "confidence": score,
+                "needs_review": needs_review,
+            }
+        )
+
+    return {
+        "supplier_name": supplier_name,
+        "invoice_no": invoice_no,
+        "date": invoice_date,
+        "items": items,
+        "requires_confirmation": True,
+    }
