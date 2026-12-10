@@ -42,10 +42,10 @@ export default function LoginSetupScreen({ lang, setLang, onAuthenticated }) {
         language: lang === 'hi' ? 'hi' : 'en',
       });
       setUserId(data.user_id);
-      if (skipToSetup || data.needs_setup) {
+      if (skipToSetup || data.needs_setup || !data.shop_id) {
         setStep('setup');
       } else {
-        onAuthenticated(data.shop_id || 1);
+        onAuthenticated(data.shop_id);
       }
     } catch (e) {
       setError(e.message);

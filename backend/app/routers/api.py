@@ -25,7 +25,7 @@ from app.schemas import (
     VerifyOtpRequest,
     VoiceParseRequest,
 )
-from app.services.expiry import create_return_claim, get_expiry_summary
+from app.services.expiry import create_return_claim, get_expiry_summary, parse_expiry_date
 from app.services.forecasting import generate_buy_suggestions
 from app.services.inventory import (
     add_product_batch,
@@ -93,10 +93,9 @@ def verify_otp(req: VerifyOtpRequest) -> dict[str, Any]:
             user_id = cur.lastrowid
         else:
             user_id = user["id"]
+        # Only ever return the caller's own shop. A new user must go through shop setup;
+        # never fall back to another owner's shop (that would expose their data).
         shop = conn.execute("SELECT * FROM shops WHERE owner_id = ? ORDER BY id ASC LIMIT 1", (user_id,)).fetchone()
-        if not shop:
-            # Fallback to seeded default shop for seamless pilot testing
-            shop = conn.execute("SELECT * FROM shops ORDER BY id ASC LIMIT 1").fetchone()
         return {
             "authenticated": True,
             "user_id": user_id,
@@ -172,14 +171,15 @@ def export_shop_data(shop_id: int) -> dict[str, Any]:
 
 @router.delete("/shop/{shop_id}/data")
 def delete_shop_data(shop_id: int) -> dict[str, Any]:
-    """DPDP Act 2023 compliance: delete inventory, sales, and personal records for a shop."""
+    """DPDP Act 2023 compliance: erase the shop and its owner's personal record.
+
+    Deleting the user row cascades (ON DELETE CASCADE) to the shop and every table that
+    references it: suppliers, products, batches, sales, purchases, returns, alerts,
+    stock-outs, unmet requests, forecasts and buy suggestions.
+    """
     with db_session() as conn:
-        _get_shop_context(conn, shop_id)
-        conn.execute("DELETE FROM products WHERE shop_id = ?", (shop_id,))
-        conn.execute("DELETE FROM sales WHERE shop_id = ?", (shop_id,))
-        conn.execute("DELETE FROM purchases WHERE shop_id = ?", (shop_id,))
-        conn.execute("DELETE FROM return_claims WHERE shop_id = ?", (shop_id,))
-        conn.execute("DELETE FROM unmet_requests WHERE shop_id = ?", (shop_id,))
+        shop = _get_shop_context(conn, shop_id)
+        conn.execute("DELETE FROM users WHERE id = ?", (shop["owner_id"],))
         return {"deleted": True, "shop_id": shop_id}
 
 
@@ -345,7 +345,10 @@ def expiry_summary(shop_id: int) -> dict[str, Any]:
 @router.post("/returns")
 def submit_return_claim(req: ReturnClaimCreate) -> dict[str, Any]:
     with db_session() as conn:
-        return create_return_claim(conn, req.shop_id, req.supplier_id, req.batch_ids, req.mark_returned)
+        try:
+            return create_return_claim(conn, req.shop_id, req.supplier_id, req.batch_ids, req.mark_returned)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 # --- F4 & F6: Voice-to-Data & Bill Scanning OCR ---
@@ -364,6 +367,15 @@ def bill_parse(req: BillParseRequest) -> dict[str, Any]:
 
 @router.post("/bill/confirm")
 def bill_confirm(req: BillConfirmRequest) -> dict[str, Any]:
+    # Validate every row before writing anything, so a bad row can't leave a half-imported bill.
+    bad_rows = []
+    for idx, item in enumerate(req.items, 1):
+        try:
+            parse_expiry_date(item.expiry_date)
+        except ValueError:
+            bad_rows.append(f"row {idx} ({item.product_name}): expiry '{item.expiry_date}'")
+    if bad_rows:
+        raise HTTPException(status_code=400, detail="Fix expiry dates before saving: " + "; ".join(bad_rows))
     with db_session() as conn:
         added: list[dict[str, Any]] = []
         for item in req.items:
@@ -447,6 +459,10 @@ def sync_offline_actions(req: SyncBatchRequest) -> dict[str, Any]:
     results: list[dict[str, Any]] = []
     with db_session() as conn:
         for action in req.actions:
+            # Each queued action runs in its own savepoint: if it fails (e.g. a sale with
+            # too little stock), its partial writes are rolled back instead of being
+            # committed along with the actions that succeeded.
+            conn.execute("SAVEPOINT sync_action")
             try:
                 if action.action_type == "add_batch":
                     res = add_product_batch(conn, ProductBatchCreate(shop_id=req.shop_id, **action.payload))
@@ -457,11 +473,17 @@ def sync_offline_actions(req: SyncBatchRequest) -> dict[str, Any]:
                 elif action.action_type == "buy_action":
                     sug_id = int(action.payload["suggestion_id"])
                     status = action.payload["status"]
-                    conn.execute("UPDATE buy_suggestions SET status = ? WHERE id = ?", (status, sug_id))
+                    conn.execute(
+                        "UPDATE buy_suggestions SET status = ? WHERE id = ? AND shop_id = ?",
+                        (status, sug_id, req.shop_id),
+                    )
                     res = {"suggestion_id": sug_id, "status": status}
                 else:
                     raise ValueError(f"Unsupported action_type: {action.action_type}")
+                conn.execute("RELEASE SAVEPOINT sync_action")
                 results.append({"client_id": action.client_id, "ok": True, "result": res})
             except Exception as exc:
+                conn.execute("ROLLBACK TO SAVEPOINT sync_action")
+                conn.execute("RELEASE SAVEPOINT sync_action")
                 results.append({"client_id": action.client_id, "ok": False, "error": str(exc)})
     return {"synced_count": sum(1 for r in results if r["ok"]), "results": results}

@@ -233,6 +233,12 @@ def seed_database(conn: sqlite3.Connection, reference_date: date | None = None) 
         ("Mustard Oil", "Oil", "litre", "Jaipur", 142.0, "Consumer Affairs", today.isoformat()),
         ("Mustard Oil", "Oil", "litre", "Jaipur", 152.0, "Owner Bill", today.isoformat()),
         ("Mustard Oil", "Oil", "litre", "Jaipur", 164.0, "Agmarknet", today.isoformat()),
+        # Previous week's averages, so the week-over-week trend has something to compare to
+        ("Onion", "Vegetables", "kg", "Jaipur", 33.0, "Agmarknet", (today - timedelta(days=10)).isoformat()),
+        ("Tomato", "Vegetables", "kg", "Jaipur", 23.0, "Agmarknet", (today - timedelta(days=9)).isoformat()),
+        ("Potato", "Vegetables", "kg", "Jaipur", 20.7, "Agmarknet", (today - timedelta(days=9)).isoformat()),
+        ("Cauliflower", "Vegetables", "kg", "Jaipur", 28.5, "Agmarknet", (today - timedelta(days=11)).isoformat()),
+        ("Green chilli", "Vegetables", "kg", "Jaipur", 50.0, "Agmarknet", (today - timedelta(days=8)).isoformat()),
     ]
     conn.executemany(
         "INSERT INTO price_points (item_name, category, unit, location, price, source, date) VALUES (?, ?, ?, ?, ?, ?, ?)",

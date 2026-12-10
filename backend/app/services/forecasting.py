@@ -24,17 +24,25 @@ def generate_buy_suggestions(
     ref = today or date.today()
     weather = get_weather_and_tips(conn, shop_id, ref)
     boosted_cats: set[str] = set()
-    weather_reason_parts: list[str] = []
+    # Reason text per category, so a product only shows the weather conditions that
+    # actually apply to its category (not every condition that fired for the shop).
+    weather_reasons_by_cat: dict[str, list[str]] = {}
     for tip in weather["triggered_tips"]:
         boosted_cats.update(tip["categories"])
         if tip["condition"] == "rain_or_humidity":
-            weather_reason_parts.append("Rain + high humidity ahead")
+            text = "Rain + high humidity ahead"
         elif tip["condition"] == "temp_drop":
-            weather_reason_parts.append(f"{weather['summary']['temp_drop_c']:.0f}°C temp drop")
+            text = f"{weather['summary']['temp_drop_c']:.0f}°C temp drop"
         elif tip["condition"] == "heatwave":
-            weather_reason_parts.append("Heatwave ahead")
-
-    weather_prefix = " · ".join(dict.fromkeys(weather_reason_parts))
+            text = "Heatwave ahead"
+        elif tip["condition"] == "poor_aqi":
+            text = "Poor air quality ahead"
+        else:
+            continue
+        for cat in tip["categories"]:
+            parts = weather_reasons_by_cat.setdefault(cat, [])
+            if text not in parts:
+                parts.append(text)
 
     # Count distinct days of sales history to determine model version (F9.1)
     hist_span = conn.execute(
@@ -117,8 +125,8 @@ def generate_buy_suggestions(
         hi_qty = max(suggested_qty, int(math.ceil(min(max(0.0, p90 + safety_stock - usable_stock), max_sellable_before_expiry))))
 
         reasons: list[str] = []
-        if p["category"] in boosted_cats and weather_prefix:
-            reasons.append(weather_prefix)
+        if weather_reasons_by_cat.get(p["category"]):
+            reasons.append(" · ".join(weather_reasons_by_cat[p["category"]]))
         if sold_30 > 0:
             reasons.append(f"avg {base_daily:.1f}/day sold")
         else:
@@ -129,7 +137,12 @@ def generate_buy_suggestions(
             reasons.append(f"{usable_stock:g} usable in stock")
         reason_str = " · ".join(reasons)
 
-        # Persist forecast row
+        # Persist one forecast row per product per day (the dashboard recomputes on every
+        # load, so replace today's row instead of piling up duplicates).
+        conn.execute(
+            "DELETE FROM forecasts WHERE shop_id = ? AND product_id = ? AND made_on = ? AND horizon_days = ?",
+            (shop_id, pid, ref.isoformat(), horizon_days),
+        )
         conn.execute(
             """INSERT INTO forecasts (shop_id, product_id, made_on, horizon_days, p10, p50, p90, model_version)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
@@ -174,7 +187,6 @@ def generate_buy_suggestions(
             }
         )
 
-    conn.commit()
     suggestions.sort(key=lambda x: (-x["suggested_qty"], x["product_name"]))
 
     # Backtest accuracy metric (WAPE on last 14 days vs prior 14 days moving average)
@@ -184,14 +196,15 @@ def generate_buy_suggestions(
         "model_version": model_version,
         "history_days": history_days,
         "horizon_days": horizon_days,
-        "accuracy_pct": round((1.0 - wape) * 100, 1),
-        "wape": round(wape, 3),
+        # None until there are actual sales to back-test against (never show a made-up score).
+        "accuracy_pct": round(max(0.0, 1.0 - wape) * 100, 1) if wape is not None else None,
+        "wape": round(wape, 3) if wape is not None else None,
         "suggestions": suggestions,
         "disclaimer": "Quantities never exceed what you can sell before expiry. Stock levels only, never treatment advice.",
     }
 
 
-def _compute_backtest_wape(conn: sqlite3.Connection, shop_id: int, ref: date) -> float:
+def _compute_backtest_wape(conn: sqlite3.Connection, shop_id: int, ref: date) -> float | None:
     test_start = (ref - timedelta(days=14)).isoformat()
     train_start = (ref - timedelta(days=44)).isoformat()
 
@@ -219,5 +232,6 @@ def _compute_backtest_wape(conn: sqlite3.Connection, shop_id: int, ref: date) ->
         total_abs_err += abs(actual - pred)
 
     if total_actual <= 0:
-        return 0.14
-    return min(0.5, total_abs_err / total_actual)
+        return None
+    # Report the real error; capping it would overstate accuracy.
+    return total_abs_err / total_actual

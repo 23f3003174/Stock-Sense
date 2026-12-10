@@ -222,3 +222,85 @@ def test_forecasting_shelf_life_cap_and_api_flow(isolated_db: Path):
         assert exp_data["shop"]["name"] == "Sharma Medical Store"
         assert len(exp_data["products"]) >= 13
 
+
+
+def test_sync_rolls_back_a_failed_action_without_losing_the_others(isolated_db: Path):
+    with TestClient(app) as client:
+        before = client.get("/api/inventory/1").json()["items"]
+        before_total = sum(i["qty"] for i in before)
+        some_pid = before[0]["product_id"]
+        stock_of_pid = sum(i["qty"] for i in before if i["product_id"] == some_pid)
+
+        res = client.post("/api/sync", json={
+            "shop_id": 1,
+            "actions": [
+                # Two lines: the first could be deducted, the second is impossible -> whole action fails
+                {"client_id": "bad", "action_type": "record_sale", "payload": {
+                    "items": [{"product_id": some_pid, "qty": 1}, {"product_id": some_pid, "qty": stock_of_pid + 999}],
+                }},
+                {"client_id": "ok", "action_type": "unmet_request", "payload": {"item_text": "Zincovit Syrup"}},
+            ],
+        }).json()
+        assert [r["ok"] for r in res["results"]] == [False, True]
+
+        after_total = sum(i["qty"] for i in client.get("/api/inventory/1").json()["items"])
+        assert after_total == before_total  # the failed sale left no partial deduction behind
+
+
+def test_new_user_is_sent_to_setup_not_to_another_shop(isolated_db: Path):
+    with TestClient(app) as client:
+        res = client.post("/api/auth/verify-otp", json={"phone": "+919999900000", "otp": "1234"}).json()
+        assert res["shop_id"] is None
+        assert res["needs_setup"] is True
+
+
+def test_bill_confirm_rejects_bad_expiry_without_partial_import(isolated_db: Path):
+    with TestClient(app) as client:
+        before = len(client.get("/api/inventory/1").json()["items"])
+        res = client.post("/api/bill/confirm", json={
+            "shop_id": 1,
+            "supplier_name": "Gupta Pharma Distributors",
+            "items": [
+                {"product_name": "Good Row", "batch_no": "GR01", "expiry_date": "05/2028", "qty": 5},
+                {"product_name": "Bad Row", "batch_no": "BR01", "expiry_date": "someday", "qty": 5},
+            ],
+        })
+        assert res.status_code == 400
+        assert len(client.get("/api/inventory/1").json()["items"]) == before
+
+
+def test_dead_stock_ignores_products_selling_from_a_sold_out_batch(isolated_db: Path):
+    today = date(2026, 12, 10)
+    with db_session(isolated_db) as conn:
+        old = add_product_batch(conn, ProductBatchCreate(
+            shop_id=1, product_name="Fast Mover", batch_no="FM01", expiry_date="2027-12", qty=2, purchase_price=10,
+        ), today=today)
+        add_product_batch(conn, ProductBatchCreate(
+            shop_id=1, product_name="Fast Mover", batch_no="FM02", expiry_date="2028-06", qty=5, purchase_price=10,
+        ), today=today)
+        # Sells out the earlier batch only (FEFO), so the remaining batch has no sales of its own
+        record_sale(conn, SaleCreateRequest(shop_id=1, items=[SaleLineItem(product_id=old["product_id"], qty=2)]), today=today)
+        from app.services.inventory import get_dead_stock
+        dead = get_dead_stock(conn, 1, inactive_days=60, today=today)
+        assert all(d["product_name"] != "Fast Mover" for d in dead)
+
+
+def test_return_claim_only_accepts_this_suppliers_batches(isolated_db: Path):
+    with TestClient(app) as client:
+        exp = client.get("/api/expiry/1").json()
+        groups = exp["return_by_supplier"]
+        assert len(groups) >= 2
+        a, b = groups[0], groups[1]
+        res = client.post("/api/returns", json={
+            "shop_id": 1, "supplier_id": a["supplier_id"], "batch_ids": [i["batch_id"] for i in b["items"]],
+        })
+        assert res.status_code == 400
+
+
+def test_delete_shop_data_erases_shop_and_owner(isolated_db: Path):
+    with TestClient(app) as client:
+        assert client.delete("/api/shop/1/data").json()["deleted"] is True
+        assert client.get("/api/shop/1").status_code == 404
+    with db_session(isolated_db) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM products WHERE shop_id = 1").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM suppliers WHERE shop_id = 1").fetchone()[0] == 0
