@@ -216,9 +216,9 @@ def get_expiry_summary(
         SELECT COALESCE(SUM(ri.value), 0) AS saved
         FROM return_items ri
         JOIN return_claims rc ON rc.id = ri.claim_id
-        WHERE rc.shop_id = ? AND rc.status = 'returned'
+        WHERE rc.shop_id = ? AND rc.status = 'returned' AND rc.created_at >= ?
         """,
-        (shop_id,),
+        (shop_id, ref.replace(day=1).isoformat()),
     ).fetchone()
     saved_value = round(float(saved_row["saved"]), 2) if saved_row else 0.0
 
@@ -242,6 +242,23 @@ def create_return_claim(
     mark_returned: bool = False,
 ) -> dict[str, Any]:
     status = "returned" if mark_returned else "shared"
+    # Only batches of this shop, from this supplier, with stock left can be claimed.
+    rows = []
+    for bid in dict.fromkeys(batch_ids):
+        row = conn.execute(
+            """
+            SELECT b.id, b.qty, b.purchase_price
+            FROM batches b
+            JOIN products p ON p.id = b.product_id
+            WHERE b.id = ? AND p.shop_id = ? AND b.supplier_id = ? AND b.qty > 0
+            """,
+            (bid, shop_id, supplier_id),
+        ).fetchone()
+        if row:
+            rows.append(row)
+    if not rows:
+        raise ValueError("No returnable batches from this supplier in the request")
+
     cur = conn.execute(
         "INSERT INTO return_claims (shop_id, supplier_id, status) VALUES (?, ?, ?)",
         (shop_id, supplier_id, status),
@@ -250,18 +267,8 @@ def create_return_claim(
     total_value = 0.0
     claimed_count = 0
 
-    for bid in batch_ids:
-        row = conn.execute(
-            """
-            SELECT b.id, b.qty, b.purchase_price
-            FROM batches b
-            JOIN products p ON p.id = b.product_id
-            WHERE b.id = ? AND p.shop_id = ? AND b.qty > 0
-            """,
-            (bid, shop_id),
-        ).fetchone()
-        if not row:
-            continue
+    for row in rows:
+        bid = row["id"]
         val = round(float(row["qty"]) * float(row["purchase_price"]), 2)
         conn.execute(
             "INSERT INTO return_items (claim_id, batch_id, qty, value) VALUES (?, ?, ?, ?)",
@@ -275,7 +282,6 @@ def create_return_claim(
         total_value += val
         claimed_count += 1
 
-    conn.commit()
     return {
         "claim_id": claim_id,
         "status": status,

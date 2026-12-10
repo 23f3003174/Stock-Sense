@@ -49,9 +49,13 @@ export default function App() {
 
   useEffect(() => {
     function handleOnline() {
+      if (!shopId) return;
       flushOfflineQueue(shopId)
         .then((res) => {
-          if (res.synced_count > 0) {
+          if (res.failed_count > 0) {
+            showToast(`⚠️ ${res.failed_count} offline action(s) could not be saved: ${res.failed_errors[0]}`);
+            bumpRefresh();
+          } else if (res.synced_count > 0) {
             showToast(`Synced ${res.synced_count} offline actions ✓`);
             bumpRefresh();
           }
@@ -59,8 +63,11 @@ export default function App() {
         .catch(() => {});
     }
     window.addEventListener('online', handleOnline);
+    // Also flush anything left queued from an earlier session once we're logged in and online,
+    // not only when the browser fires an 'online' event.
+    if (screen !== 'login' && navigator.onLine && getOfflineQueue().length > 0) handleOnline();
     return () => window.removeEventListener('online', handleOnline);
-  }, [shopId, showToast, bumpRefresh]);
+  }, [shopId, screen, showToast, bumpRefresh]);
 
   const navItems = [
     ['home', '1. Home — today’s actions'],

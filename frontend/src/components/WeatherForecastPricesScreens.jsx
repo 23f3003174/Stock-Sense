@@ -40,6 +40,13 @@ export function WeatherScreen({ lang, shopId, onBack, showToast }) {
         </button>
       </div>
 
+      {data.has_forecast === false && (
+        <div className="alert a-orange">
+          <b>No weather forecast saved for your shop's location yet</b>
+          Tap Refresh while online to download the 7-day forecast.
+        </div>
+      )}
+
       <div className="forecast-strip">
         {(data.days || []).map((d) => {
           const dt = new Date(d.date);
@@ -154,11 +161,13 @@ export function ForecastScreen({ lang, shopId, refreshKey, showToast }) {
       <div className="sec">{t(lang, 'forecastAccuracy')}</div>
       <div className="stats">
         <div className="stat">
-          <div className="v">{data.accuracy_pct}%</div>
-          <div className="l">{t(lang, 'forecastAccuracy')}</div>
+          <div className="v">{data.accuracy_pct != null ? `${data.accuracy_pct}%` : '—'}</div>
+          <div className="l">
+            {data.accuracy_pct != null ? t(lang, 'forecastAccuracy') : 'Not enough sales yet to measure'}
+          </div>
         </div>
         <div className="stat">
-          <div className="v">{data.wape}</div>
+          <div className="v">{data.wape != null ? data.wape : '—'}</div>
           <div className="l">Backtest WAPE</div>
         </div>
       </div>
@@ -193,9 +202,16 @@ export function PricesScreen({ lang }) {
       {items.map((x) => {
         const span = x.high - x.low;
         const pos = span > 0 ? ((x.avg - x.low) / span) * 100 : 50;
-        const up = x.trend_pct > 0;
-        const trColor = up ? 'var(--red)' : x.trend_pct < 0 ? 'var(--green)' : 'var(--muted)';
-        const trLabel = up ? `▲ ${x.trend_pct}%` : x.trend_pct < 0 ? `▼ ${Math.abs(x.trend_pct)}%` : '– 0%';
+        const hasTrend = x.trend_pct != null;
+        const up = hasTrend && x.trend_pct > 0;
+        const trColor = up ? 'var(--red)' : hasTrend && x.trend_pct < 0 ? 'var(--green)' : 'var(--muted)';
+        const trLabel = !hasTrend
+          ? 'new this week'
+          : up
+            ? `▲ ${x.trend_pct}% vs last week`
+            : x.trend_pct < 0
+              ? `▼ ${Math.abs(x.trend_pct)}% vs last week`
+              : '– same as last week';
         return (
           <div key={x.item_name} className="card">
             <div className="between">

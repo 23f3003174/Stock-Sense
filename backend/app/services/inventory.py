@@ -5,6 +5,7 @@ from datetime import date, timedelta
 from typing import Any
 
 from app.schemas import ProductBatchCreate, SaleCreateRequest, UnmetRequestCreate
+from app.services.categories import resolve_category
 from app.services.expiry import classify_batch, parse_expiry_date
 
 
@@ -151,7 +152,7 @@ def add_product_batch(
         conn,
         req.shop_id,
         req.product_name,
-        req.category,
+        resolve_category(req.product_name, req.category),
         req.unit,
         req.barcode,
         req.mrp or round(req.purchase_price * 1.18, 2),
@@ -191,7 +192,6 @@ def add_product_batch(
         "UPDATE stock_outs SET end_date = ? WHERE shop_id = ? AND product_id = ? AND end_date IS NULL",
         (ref.isoformat(), req.shop_id, product_id),
     )
-    conn.commit()
     return {
         "batch_id": batch_id,
         "product_id": product_id,
@@ -282,7 +282,6 @@ def record_sale(
             stock_outs_triggered.append(line.product_id)
 
     conn.execute("UPDATE sales SET total = ? WHERE id = ?", (round(sale_total, 2), sale_id))
-    conn.commit()
     return {
         "sale_id": sale_id,
         "date": ref.isoformat(),
@@ -302,7 +301,6 @@ def record_unmet_request(
         "INSERT INTO unmet_requests (shop_id, item_text, product_id, date) VALUES (?, ?, ?, ?)",
         (req.shop_id, req.item_text.strip(), req.product_id, ref.isoformat()),
     )
-    conn.commit()
     return {"id": cur.lastrowid, "item_text": req.item_text.strip(), "date": ref.isoformat()}
 
 
@@ -323,11 +321,17 @@ def get_dead_stock(
             p.unit,
             COALESCE(SUM(b.qty), 0) AS qty_on_hand,
             COALESCE(SUM(b.qty * b.purchase_price), 0) AS locked_value,
-            MAX(s.date) AS last_sold_date
+            -- Last sale across ALL batches of the product, including batches already sold out.
+            -- (Joining sales only through in-stock batches wrongly flagged fast sellers as dead.)
+            (
+                SELECT MAX(s.date)
+                FROM sale_items si
+                JOIN sales s ON s.id = si.sale_id
+                JOIN batches b2 ON b2.id = si.batch_id
+                WHERE b2.product_id = p.id
+            ) AS last_sold_date
         FROM products p
         JOIN batches b ON b.product_id = p.id AND b.qty > 0
-        LEFT JOIN sale_items si ON si.batch_id = b.id
-        LEFT JOIN sales s ON s.id = si.sale_id
         WHERE p.shop_id = ?
         GROUP BY p.id
         HAVING last_sold_date IS NULL OR last_sold_date < ?

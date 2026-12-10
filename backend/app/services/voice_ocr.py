@@ -6,6 +6,7 @@ import sqlite3
 from datetime import date
 from typing import Any
 
+from app.services.categories import classify_product
 from app.services.expiry import parse_expiry_date
 
 HINDI_NUMBERS = {
@@ -53,28 +54,62 @@ def fuzzy_match_product(
         return None, 0.0
 
     q = text.lower().strip()
+    q_tokens = [t for t in re.split(r"[\s,()]+", q) if t]
+    q_words = [t for t in q_tokens if _is_distinctive(t)]
+    q_numbers = {t for t in q_tokens if t.isdigit()}
     best_row: sqlite3.Row | None = None
     best_score = 0.0
 
     for row in rows:
         pname = row["name"].lower()
-        if pname in q:
+        if re.search(rf"(?<![a-z0-9]){re.escape(pname)}(?![a-z0-9])", q):
             score = 0.98
         else:
-            q_tokens = [t for t in re.split(r"[\s,]+", q) if len(t) >= 2]
-            p_tokens = [t for t in re.split(r"[\s,]+", pname) if len(t) >= 2]
-            overlap = sum(1 for pt in p_tokens if any(pt == qt or pt in qt for qt in q_tokens))
-            token_score = overlap / max(len(p_tokens), 1)
-            seq_score = difflib.SequenceMatcher(None, pname, q[: len(pname) + 8]).ratio()
-            score = max(token_score * 0.95, seq_score)
+            p_tokens = [t for t in re.split(r"[\s,()]+", pname) if t]
+            # Match on brand/drug words only. Quantities ("10"), units ("ml", "patte") and
+            # forms ("syrup", "tablet") are shared by many products, so they must not count:
+            # before, "Crocin, 10 patte" matched "Cetirizine 10" and "Ascoril syrup" matched
+            # "Benadryl Syrup".
+            p_words = [t for t in p_tokens if _is_distinctive(t)]
+            if not p_words:
+                score = 0.0
+            else:
+                overlap = sum(
+                    1 for pw in p_words
+                    if any(pw == qw or difflib.SequenceMatcher(None, pw, qw).ratio() >= 0.85 for qw in q_words)
+                )
+                score = (overlap / len(p_words)) * 0.95
+                # Same brand but the product's strength/size number isn't in the sentence
+                # ("Pan D" vs "Pan 40"): keep the guess but below the confidence bar, so the
+                # owner is asked to check it.
+                p_numbers = {t for t in p_tokens if t.isdigit()}
+                if score > 0 and p_numbers and not (p_numbers & q_numbers):
+                    score = min(score, 0.7)
 
         if score > best_score:
             best_score = score
             best_row = row
 
-    if best_row and best_score >= 0.45:
+    if best_row and best_score >= 0.6:
         return dict(best_row), round(best_score, 2)
     return None, round(best_score, 2)
+
+
+_GENERIC_WORDS = {
+    "syrup", "tablet", "tablets", "tab", "tabs", "capsule", "capsules", "cap", "caps", "gel", "cream",
+    "powder", "drops", "injection", "ointment", "lotion", "spray", "strip", "strips", "patte", "patta",
+    "bottle", "bottles", "sachet", "sachets", "tube", "tubes", "vial", "vials", "box", "pack", "packet",
+    "ml", "mg", "gm", "g", "kg", "litre", "ltr", "vet", "batch", "expiry", "exp", "rate", "rs", "rupaye",
+    "rupees", "becha", "bech", "sold", "sale", "kitna", "bacha", "hai", "add", "stock", "from", "se",
+}
+
+
+def _is_distinctive(token: str) -> bool:
+    """A word that identifies a product (brand or drug name), not a number, unit or form."""
+    t = token.strip(".:-?#")
+    if len(t) < 2 or t in _GENERIC_WORDS or t in HINDI_NUMBERS:
+        return False
+    return not re.fullmatch(r"\d+(?:\.\d+)?(?:ml|mg|gm|g|kg)?", t)
 
 
 def _extract_number_before_unit(text: str) -> tuple[float | None, str | None]:
@@ -196,7 +231,7 @@ def parse_voice_transcript(
         "match_score": match_score,
         "extracted": {
             "product_name": product_name,
-            "category": matched_product["category"] if matched_product else "Tablets",
+            "category": matched_product["category"] if matched_product else classify_product(product_name),
             "qty": qty if qty is not None else 1.0,
             "unit": unit or "strip",
             "batch_no": batch_no,
@@ -261,7 +296,7 @@ def parse_bill_text(
             {
                 "product_name": matched["name"] if matched else raw_name.title(),
                 "matched_product_id": matched["id"] if matched else None,
-                "category": matched["category"] if matched else "Tablets",
+                "category": matched["category"] if matched else classify_product(raw_name),
                 "unit": matched["unit"] if matched else "strip",
                 "batch_no": batch_no,
                 "expiry_date": exp_iso,

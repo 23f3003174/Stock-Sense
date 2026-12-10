@@ -45,7 +45,8 @@ class SupplierUpdate(BaseModel):
 class ProductBatchCreate(BaseModel):
     shop_id: int = 1
     product_name: str = Field(..., min_length=1)
-    category: str = "Tablets"
+    # Use-based category (e.g. "Fever & Pain"). Leave blank to auto-detect from the name.
+    category: str = ""
     unit: str = "strip"
     barcode: str = ""
     mrp: float = Field(0, ge=0)
@@ -88,7 +89,8 @@ class BillParseRequest(BaseModel):
 
 class BillConfirmItem(BaseModel):
     product_name: str
-    category: str = "Tablets"
+    # Use-based category (e.g. "Fever & Pain"). Leave blank to auto-detect from the name.
+    category: str = ""
     unit: str = "strip"
     batch_no: str = ""
     expiry_date: str

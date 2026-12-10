@@ -4,6 +4,8 @@ import json
 import sqlite3
 from datetime import date, timedelta
 
+from app.services.categories import insert_default_weather_rules
+
 
 def seed_database(conn: sqlite3.Connection, reference_date: date | None = None) -> None:
     """Populate realistic sample data matching 03_Prototype.html & 02_Core_Functionality.md if empty."""
@@ -43,19 +45,19 @@ def seed_database(conn: sqlite3.Connection, reference_date: date | None = None) 
 
     # 3. Products
     products_spec = [
-        ("Azithral 500", "Tablets", "strip", "8901234500011", 132.0, 730, 5),
-        ("Benadryl Syrup 100ml", "Syrups", "bottle", "8901234500028", 155.0, 730, 3),
-        ("Dolo 650", "Tablets", "strip", "8901234500035", 33.0, 730, 10),
-        ("Pan 40", "Tablets", "strip", "8901234500042", 165.0, 730, 5),
-        ("ORS Powder", "Electrolytes", "sachet", "8901234500059", 21.0, 540, 12),
-        ("Ivermectin (Vet) 10ml", "Vet", "vial", "8901234500066", 95.0, 365, 2),
-        ("Cetirizine 10", "Tablets", "strip", "8901234500073", 22.0, 730, 10),
-        ("Zincovit", "Tablets", "strip", "8901234500080", 110.0, 730, 5),
-        ("Volini Gel 30g", "Topicals", "tube", "8901234500097", 130.0, 730, 3),
-        ("Meftal Spas", "Tablets", "strip", "8901234500103", 52.0, 730, 5),
-        ("Paracetamol 650", "Tablets", "strip", "8901234500110", 30.0, 730, 10),
-        ("Cough syrup 100ml", "Syrups", "bottle", "8901234500127", 115.0, 540, 3),
-        ("Mosquito repellent", "Repellents", "tube", "8901234500134", 88.0, 730, 6),
+        ("Azithral 500", "Antibiotics", "strip", "8901234500011", 132.0, 730, 5),
+        ("Benadryl Syrup 100ml", "Cough & Cold", "bottle", "8901234500028", 155.0, 730, 3),
+        ("Dolo 650", "Fever & Pain", "strip", "8901234500035", 33.0, 730, 10),
+        ("Pan 40", "Stomach & Digestion", "strip", "8901234500042", 165.0, 730, 5),
+        ("ORS Powder", "ORS & Electrolytes", "sachet", "8901234500059", 21.0, 540, 12),
+        ("Ivermectin (Vet) 10ml", "Vet Medicines", "vial", "8901234500066", 95.0, 365, 2),
+        ("Cetirizine 10", "Allergy", "strip", "8901234500073", 22.0, 730, 10),
+        ("Zincovit", "Vitamins & Supplements", "strip", "8901234500080", 110.0, 730, 5),
+        ("Volini Gel 30g", "Muscle & Joint Pain", "tube", "8901234500097", 130.0, 730, 3),
+        ("Meftal Spas", "Stomach & Digestion", "strip", "8901234500103", 52.0, 730, 5),
+        ("Paracetamol 650", "Fever & Pain", "strip", "8901234500110", 30.0, 730, 10),
+        ("Cough syrup 100ml", "Cough & Cold", "bottle", "8901234500127", 115.0, 540, 3),
+        ("Mosquito repellent", "Mosquito Repellents", "tube", "8901234500134", 88.0, 730, 6),
     ]
     product_ids: dict[str, int] = {}
     for p in products_spec:
@@ -138,55 +140,8 @@ def seed_database(conn: sqlite3.Connection, reference_date: date | None = None) 
                 sale_total += qty * price
         conn.execute("UPDATE sales SET total = ? WHERE id = ?", (round(sale_total, 2), sale_id))
 
-    # 6. Weather Rules (F8)
-    weather_rules = [
-        (
-            "pharmacy",
-            "rain_or_humidity",
-            80.0,
-            json.dumps(["Electrolytes", "Tablets", "Repellents"]),
-            "Heavy rain / high humidity expected: stock more ORS, paracetamol and mosquito repellents.",
-        ),
-        (
-            "pharmacy",
-            "temp_drop",
-            5.0,
-            json.dumps(["Syrups", "Tablets"]),
-            "Temperature drop >= 5C expected: cough syrups, cold tablets and inhalers usually rise.",
-        ),
-        (
-            "pharmacy",
-            "heatwave",
-            40.0,
-            json.dumps(["Electrolytes"]),
-            "Heatwave (> 40C) expected: stock extra ORS, electrolytes and glucose.",
-        ),
-        (
-            "pharmacy",
-            "poor_aqi",
-            200.0,
-            json.dumps(["Tablets", "Syrups"]),
-            "Poor AQI alert: antihistamines, inhalers and masks see higher demand.",
-        ),
-        (
-            "vet",
-            "rain_or_humidity",
-            80.0,
-            json.dumps(["Vet"]),
-            "Monsoon humidity alert: stock monsoon livestock supplements and anti-infectives.",
-        ),
-        (
-            "kirana",
-            "rain_or_humidity",
-            80.0,
-            json.dumps(["Grains", "Pulses"]),
-            "High humidity expected: keep grains & pulses sealed dry; fewer leafy vegetables.",
-        ),
-    ]
-    conn.executemany(
-        "INSERT INTO weather_rules (shop_type, condition, threshold, product_categories, message) VALUES (?, ?, ?, ?, ?)",
-        weather_rules,
-    )
+    # 6. Weather Rules (F8): keyed to use-based categories (see services/categories.py)
+    insert_default_weather_rules(conn)
 
     # 7. Default offline 7-day Jaipur weather forecast (matches prototype Fri rain + temp drop)
     weather_days = [
@@ -233,6 +188,12 @@ def seed_database(conn: sqlite3.Connection, reference_date: date | None = None) 
         ("Mustard Oil", "Oil", "litre", "Jaipur", 142.0, "Consumer Affairs", today.isoformat()),
         ("Mustard Oil", "Oil", "litre", "Jaipur", 152.0, "Owner Bill", today.isoformat()),
         ("Mustard Oil", "Oil", "litre", "Jaipur", 164.0, "Agmarknet", today.isoformat()),
+        # Previous week's averages, so the week-over-week trend has something to compare to
+        ("Onion", "Vegetables", "kg", "Jaipur", 33.0, "Agmarknet", (today - timedelta(days=10)).isoformat()),
+        ("Tomato", "Vegetables", "kg", "Jaipur", 23.0, "Agmarknet", (today - timedelta(days=9)).isoformat()),
+        ("Potato", "Vegetables", "kg", "Jaipur", 20.7, "Agmarknet", (today - timedelta(days=9)).isoformat()),
+        ("Cauliflower", "Vegetables", "kg", "Jaipur", 28.5, "Agmarknet", (today - timedelta(days=11)).isoformat()),
+        ("Green chilli", "Vegetables", "kg", "Jaipur", 50.0, "Agmarknet", (today - timedelta(days=8)).isoformat()),
     ]
     conn.executemany(
         "INSERT INTO price_points (item_name, category, unit, location, price, source, date) VALUES (?, ?, ?, ?, ?, ?, ?)",

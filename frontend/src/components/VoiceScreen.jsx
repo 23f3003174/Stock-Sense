@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { apiPost } from '../api';
 import { t } from '../i18n';
+import CategorySelect from './CategorySelect.jsx';
 
 const SAMPLE_SENTENCES = [
   'Dolo 650, das patte, batch AB123, expiry March 2027, rate 28 rupaye',
@@ -31,14 +32,8 @@ export default function VoiceScreen({ lang, shopId, onBack, onDone, showToast })
   function startMic() {
     const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (!SpeechRec) {
-      // Graceful fallback simulation when browser lacks SpeechRecognition
-      setListening(true);
-      setTimeout(() => {
-        const sample = SAMPLE_SENTENCES[0];
-        setTranscript(sample);
-        setListening(false);
-        parseText(sample);
-      }, 900);
+      // Don't pretend the owner said something: tell them, and let them type or tap a sample.
+      showToast('Voice input is not supported in this browser. Type the text or tap a sample below.');
       return;
     }
 
@@ -80,13 +75,19 @@ export default function VoiceScreen({ lang, shopId, onBack, onDone, showToast })
         });
         showToast(queued ? 'Offline: sale queued for sync' : `Saved sale ✓ ${form.product_name} × ${form.qty}`);
       } else {
+        // Never invent an expiry date: the whole expiry/return feature depends on it being real.
+        if (!String(form.expiry_date || '').trim()) {
+          showToast('Please enter the expiry date before saving');
+          setBusy(false);
+          return;
+        }
         const payload = {
           product_name: form.product_name,
-          category: form.category || 'Tablets',
+          category: form.category || '',
           unit: form.unit || 'strip',
           supplier_name: form.supplier_name || 'Gupta Pharma Distributors',
-          batch_no: form.batch_no || 'B001',
-          expiry_date: form.expiry_date || '2027-03',
+          batch_no: form.batch_no || '',
+          expiry_date: form.expiry_date,
           qty: Number(form.qty) || 1,
           purchase_price: Number(form.purchase_price) || 0,
         };
@@ -180,6 +181,14 @@ export default function VoiceScreen({ lang, shopId, onBack, onDone, showToast })
               </div>
               {parsed.intent === 'add_stock' && (
                 <>
+                  <div className="field">
+                    <label>Category (what it's used for)</label>
+                    <CategorySelect
+                      shopId={shopId}
+                      value={form.category}
+                      onChange={(v) => setForm({ ...form, category: v })}
+                    />
+                  </div>
                   <div className="row">
                     <div className={`field grow ${lowSet.has('batch_no') ? 'warn' : ''}`}>
                       <label>Batch {lowSet.has('batch_no') ? '⚠️ check' : ''}</label>

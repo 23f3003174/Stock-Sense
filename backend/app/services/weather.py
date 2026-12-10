@@ -56,7 +56,6 @@ async def refresh_weather_from_open_meteo(
                         float(hums[i]) if i < len(hums) and hums[i] is not None else 60.0,
                     ),
                 )
-            conn.commit()
             return {"source": "open-meteo", "days_updated": len(dates)}
     except Exception:
         return {"source": "offline-cache", "days_updated": 0}
@@ -85,17 +84,8 @@ def get_weather_and_tips(
         (loc_key, ref.isoformat(), end_day),
     ).fetchall()
 
-    # Fallback to any cached forecast rows if coordinates changed
-    if not forecast_rows:
-        forecast_rows = conn.execute(
-            """
-            SELECT date, temp_min, temp_max, rain_mm, humidity, aqi
-            FROM weather_daily
-            ORDER BY date ASC
-            LIMIT 7
-            """
-        ).fetchall()
-
+    # No fallback to other locations' rows: another city's weather would trigger wrong tips.
+    # With no cached forecast for this shop, return no days/tips and ask for a refresh.
     days = [dict(r) for r in forecast_rows]
     max_rain = max((d["rain_mm"] for d in days), default=0.0)
     max_hum = max((d["humidity"] for d in days), default=50.0)
@@ -152,7 +142,7 @@ def get_weather_and_tips(
         for p in products:
             if p["category"] in boosted_categories:
                 have = float(p["have_qty"])
-                target = max(int(have * 2), 15) if p["category"] != "Electrolytes" else max(int(have * 2.5), 60)
+                target = max(int(have * 2), 15) if p["category"] != "ORS & Electrolytes" else max(int(have * 2.5), 60)
                 add_qty = max(0, int(target - have))
                 if add_qty > 0:
                     suggested_items.append(
@@ -175,6 +165,7 @@ def get_weather_and_tips(
             "temp_drop_c": temp_drop,
             "max_temp_c": max_temp,
         },
+        "has_forecast": bool(days),
         "triggered_tips": triggered_tips,
         "suggested_items": suggested_items,
         "disclaimer": "Suggestions cover stock levels only, never medical treatment advice.",
