@@ -19,7 +19,7 @@ const L = (lang, en, hi) => (lang === 'hi' ? hi : en);
 const rs = (v) => `₹${Math.round(Number(v) || 0).toLocaleString('en-IN')}`;
 
 export default function App() {
-  const [lang, setLang] = useState(localStorage.getItem('stocksaathi_lang') || 'hi');
+  const [lang, setLang] = useState(localStorage.getItem('stocksense_lang') || 'hi');
   const [shopId, setShopId] = useState(null);
   const [shopType, setShopType] = useState(null);
   const [screen, setScreenRaw] = useState(getToken() ? 'loading' : 'login');
@@ -29,7 +29,7 @@ export default function App() {
   const [refreshKey, setRefreshKey] = useState(0);
   const [toastMsg, setToastMsg] = useState('');
 
-  useEffect(() => localStorage.setItem('stocksaathi_lang', lang), [lang]);
+  useEffect(() => localStorage.setItem('stocksense_lang', lang), [lang]);
 
   const allowed = navFor(shopType);
   // Never open a screen that isn't part of this business type's app.
@@ -70,8 +70,8 @@ export default function App() {
   }, [logout]);
 
   useEffect(() => {
-    window.addEventListener('stocksaathi:logout', logout);
-    return () => window.removeEventListener('stocksaathi:logout', logout);
+    window.addEventListener('stocksense:logout', logout);
+    return () => window.removeEventListener('stocksense:logout', logout);
   }, [logout]);
 
   const loadDashboard = useCallback(() => {
@@ -130,7 +130,7 @@ export default function App() {
   return (
     <div className="app-shell">
       <aside className="side-panel">
-        <h1>StockSaathi</h1>
+        <h1>StockSense</h1>
         <p>
           {L(lang, 'Cut wastage, expiry and dead stock. Earn more profit.', 'खराबी, एक्सपायरी और रुका माल घटाएँ। मुनाफ़ा बढ़ाएँ।')}
         </p>
@@ -149,7 +149,7 @@ export default function App() {
 
       <div className="phone">
         <div className="topbar">
-          <span>StockSaathi</span>
+          <span>StockSense</span>
           <div className="row" style={{ gap: 6 }}>
             <button
               onClick={() => setLang((l) => (l === 'hi' ? 'en' : 'hi'))}

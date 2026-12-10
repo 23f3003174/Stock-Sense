@@ -1,7 +1,7 @@
-const CACHE_PREFIX = 'stocksaathi_cache_';
-const QUEUE_KEY = 'stocksaathi_offline_queue';
-const FAILED_KEY = 'stocksaathi_sync_failed';
-const TOKEN_KEY = 'stocksaathi_token';
+const CACHE_PREFIX = 'stocksense_cache_';
+const QUEUE_KEY = 'stocksense_offline_queue';
+const FAILED_KEY = 'stocksense_sync_failed';
+const TOKEN_KEY = 'stocksense_token';
 
 export function getToken() {
   return localStorage.getItem(TOKEN_KEY) || '';
@@ -28,7 +28,7 @@ function authHeaders(extra = {}) {
 // A 401 means the login expired or was removed: tell the app to show the login screen.
 function checkAuth(res) {
   if (res.status === 401 && getToken()) {
-    window.dispatchEvent(new Event('stocksaathi:logout'));
+    window.dispatchEvent(new Event('stocksense:logout'));
   }
 }
 

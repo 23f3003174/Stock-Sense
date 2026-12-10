@@ -1,6 +1,6 @@
-# StockSaathi (`stocksaathi-mvp`)
+# StockSense (`stocksaathi-mvp`)
 
-StockSaathi helps small Indian businesses (MSMEs) stop losing money to **wastage, expiry, dead stock and wrong buying**. The owner records purchases, sales and wastage (by voice, bill scan or barcode). The app then analyses that data, shows **where the shop is losing money**, puts a rupee value on each problem, and says what to fix first.
+StockSense helps small Indian businesses (MSMEs) stop losing money to **wastage, expiry, dead stock and wrong buying**. The owner records purchases, sales and wastage (by voice, bill scan or barcode). The app then analyses that data, shows **where the shop is losing money**, puts a rupee value on each problem, and says what to fix first.
 
 **Who it is for (now):** pharmacies/chemists, doctors' clinics with medicine stock, vet medical stores, kirana stores and vegetable/fruit vendors. Each business type gets its own dashboard and tools.
 **Coming later:** customers (compare nearby prices, order from your regular shop) and farmers (sell directly to vendors). They appear on the start screen as "coming soon".
@@ -36,15 +36,15 @@ uv run python -m app.admin list-shops
 
 PythonAnywhere's free plan keeps files on disk, so the SQLite database (all shops' data) survives restarts. The app runs there through `backend/wsgi.py`. The built screens are committed in `frontend/dist`, so the host needs no Node.js.
 
-1. Sign up for a free **Beginner** account at pythonanywhere.com. Your username becomes the link: `https://USERNAME.pythonanywhere.com`. Pick something like `stocksaathi`.
+1. Sign up for a free **Beginner** account at pythonanywhere.com. Your username becomes the link: `https://USERNAME.pythonanywhere.com`. Pick something like `stocksense`.
 2. **Consoles → Bash**, then run:
    ```bash
    git clone https://github.com/23f3003174/Stock-Saathi.git
-   mkvirtualenv --python=/usr/bin/python3.11 stocksaathi
+   mkvirtualenv --python=/usr/bin/python3.11 stocksense
    pip install -r Stock-Saathi/backend/requirements.txt
    ```
 3. **Web → Add a new web app → Manual configuration → Python 3.11**.
-4. On the Web tab, set **Virtualenv** to `/home/USERNAME/.virtualenvs/stocksaathi`.
+4. On the Web tab, set **Virtualenv** to `/home/USERNAME/.virtualenvs/stocksense`.
 5. Click the **WSGI configuration file** link, delete everything in it, and paste this (with your username):
    ```python
    import sys
@@ -58,7 +58,7 @@ PythonAnywhere's free plan keeps files on disk, so the SQLite database (all shop
 Keep it running:
 - **Once a month**, open the Web tab and click **"Run until 1 month from today"**. Free web apps stop if you don't.
 - **Update** after a new push: in a Bash console run `cd Stock-Saathi && git pull`, then **Reload** on the Web tab.
-- **Back up** the data now and then: **Files** → `Stock-Saathi/backend/stocksaathi.db` → download.
+- **Back up** the data now and then: **Files** → `Stock-Saathi/backend/stocksense.db` → download.
 - Free accounts can only reach some websites. If live weather is blocked, the app uses its stored weather instead.
 
 **Tonight, with no sign-up (backup):** run the app on your laptop (`uv run uvicorn app.main:app --port 8000` in `backend/`) and share it with a free Cloudflare quick tunnel: `cloudflared tunnel --url http://localhost:8000`. It prints an `https://….trycloudflare.com` link that works on any phone while the laptop is on. The link changes each time.

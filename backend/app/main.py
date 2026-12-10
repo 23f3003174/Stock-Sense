@@ -16,7 +16,7 @@ from app.services.categories import migrate_to_use_based_categories
 
 
 def prepare_database() -> None:
-    """Create tables, add the demo shop (unless STOCKSAATHI_DEMO=0) and run upgrades.
+    """Create tables, add the demo shop (unless STOCKSENSE_DEMO=0) and run upgrades.
 
     Safe to run on every start. Called by the FastAPI lifespan, and directly by wsgi.py
     on hosts that run the app through WSGI (PythonAnywhere), where lifespan doesn't run.
@@ -24,7 +24,7 @@ def prepare_database() -> None:
     with db_session() as conn:
         init_db(conn)
         # The demo pharmacy (phone 98290 12345, PIN 1234) is for showing the app.
-        if os.environ.get("STOCKSAATHI_DEMO", "1") != "0":
+        if os.environ.get("STOCKSENSE_DEMO", "1") != "0":
             seed_database(conn)
             ensure_demo_pin(conn)
         # Upgrade databases created before use-based categories (no-op once done).
@@ -38,7 +38,7 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(
-    title="StockSaathi API",
+    title="StockSense API",
     version="0.2.0",
     description="Voice-first, weather-aware inventory & demand forecasting backend for India's small retailers",
     lifespan=lifespan,
@@ -57,7 +57,7 @@ app.include_router(api_router)
 
 @app.get("/health")
 def health() -> dict[str, str]:
-    return {"status": "ok", "app": "StockSaathi"}
+    return {"status": "ok", "app": "StockSense"}
 
 
 frontend_dist = Path(__file__).resolve().parent.parent.parent / "frontend" / "dist"

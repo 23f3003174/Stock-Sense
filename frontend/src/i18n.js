@@ -1,7 +1,7 @@
 export const TRANSLATIONS = {
   hi: {
-    appTitle: "StockSaathi · स्टॉक साथी",
-    tagline: "आपकी दुकान का स्मार्ट स्टॉक साथी",
+    appTitle: "StockSense · स्टॉकसेंस",
+    tagline: "नुकसान पकड़े, मुनाफ़ा बढ़ाए",
     chooseLanguage: "भाषा चुनें · Choose language",
     mobileNumber: "मोबाइल नंबर",
     sendOtp: "OTP भेजें",
@@ -64,8 +64,8 @@ export const TRANSLATIONS = {
     navBuy: "खरीद",
   },
   en: {
-    appTitle: "StockSaathi",
-    tagline: "Your voice-first, weather-aware stock companion",
+    appTitle: "StockSense",
+    tagline: "Spots your losses, grows your profit",
     chooseLanguage: "Choose language · भाषा चुनें",
     mobileNumber: "Mobile number",
     sendOtp: "Send OTP",

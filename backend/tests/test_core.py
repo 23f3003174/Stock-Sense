@@ -32,8 +32,8 @@ def logged_in_client():
 
 @pytest.fixture()
 def isolated_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    db_file = tmp_path / "test_stocksaathi.db"
-    monkeypatch.setenv("STOCKSAATHI_DB_PATH", str(db_file))
+    db_file = tmp_path / "test_stocksense.db"
+    monkeypatch.setenv("STOCKSENSE_DB_PATH", str(db_file))
     with db_session(db_file) as conn:
         init_db(conn)
         seed_database(conn, reference_date=date(2026, 12, 10))

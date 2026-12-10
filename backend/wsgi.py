@@ -1,7 +1,7 @@
 """WSGI entry point for free hosts that only run WSGI apps (e.g. PythonAnywhere free plan).
 
 FastAPI is an ASGI app; a2wsgi wraps it so a WSGI server can run it. The database is a
-SQLite file next to this one (backend/stocksaathi.db) unless STOCKSAATHI_DB_PATH is set,
+SQLite file next to this one (backend/stocksense.db) unless STOCKSENSE_DB_PATH is set,
 so on a host with a persistent disk the shops' data survives restarts.
 """
 

@@ -3,16 +3,16 @@
 # would wipe all shops' data, so don't remove it for the pilot.
 services:
   - type: web
-    name: stocksaathi
+    name: stocksense
     runtime: docker
     plan: starter
     healthCheckPath: /health
     envVars:
-      - key: STOCKSAATHI_DB_PATH
-        value: /data/stocksaathi.db
-      - key: STOCKSAATHI_DEMO
+      - key: STOCKSENSE_DB_PATH
+        value: /data/stocksense.db
+      - key: STOCKSENSE_DEMO
         value: "1"
     disk:
-      name: stocksaathi-data
+      name: stocksense-data
       mountPath: /data
       sizeGB: 1

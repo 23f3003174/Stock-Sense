@@ -1,7 +1,7 @@
 [project]
-name = "stocksaathi-backend"
+name = "stocksense-backend"
 version = "0.1.0"
-description = "StockSaathi Phase 1 MVP backend — voice-first, weather-aware inventory & demand forecasting for India's small retailers"
+description = "StockSense Phase 1 MVP backend — voice-first, weather-aware inventory & demand forecasting for India's small retailers"
 requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.115.0",

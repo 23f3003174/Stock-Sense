@@ -111,7 +111,7 @@ export function ForecastScreen({ lang, shopId, refreshKey, showToast }) {
     if (!data) return;
     const toBuy = data.suggestions.filter((s) => s.suggested_qty > 0);
     const msg = [
-      '*StockSaathi Reorder List*',
+      '*StockSense Reorder List*',
       ...toBuy.map((s, i) => `${i + 1}. ${s.product_name}: ${s.suggested_qty} ${s.unit}`),
     ].join('\n');
     if (navigator.clipboard) navigator.clipboard.writeText(msg).catch(() => {});
@@ -244,7 +244,7 @@ export function SettingsScreen({ lang, setLang, shopId, onBack, showToast }) {
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `stocksaathi-shop-${shopId}.json`;
+      a.download = `stocksense-shop-${shopId}.json`;
       a.click();
       URL.revokeObjectURL(url);
       showToast('Exported shop data JSON ✓');

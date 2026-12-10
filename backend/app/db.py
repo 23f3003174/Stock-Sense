@@ -6,11 +6,11 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
 
-DEFAULT_DB_PATH = Path(__file__).resolve().parent.parent / "stocksaathi.db"
+DEFAULT_DB_PATH = Path(__file__).resolve().parent.parent / "stocksense.db"
 
 
 def get_db_path() -> Path:
-    env_path = os.environ.get("STOCKSAATHI_DB_PATH")
+    env_path = os.environ.get("STOCKSENSE_DB_PATH")
     if env_path:
         return Path(env_path)
     return DEFAULT_DB_PATH

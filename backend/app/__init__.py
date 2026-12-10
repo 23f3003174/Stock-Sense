@@ -1,1 +1,1 @@
-# StockSaathi MVP Backend Package
+# StockSense MVP Backend Package

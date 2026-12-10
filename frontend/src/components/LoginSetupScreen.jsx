@@ -96,7 +96,7 @@ export default function LoginSetupScreen({ lang, setLang, onAuthenticated }) {
   const header = (
     <>
       <div style={{ fontSize: 40, textAlign: 'center', marginTop: 8 }}>🧾</div>
-      <h2 style={{ textAlign: 'center', marginBottom: 2 }}>StockSaathi · स्टॉक साथी</h2>
+      <h2 style={{ textAlign: 'center', marginBottom: 2 }}>StockSense · स्टॉकसेंस</h2>
       <div className="sub" style={{ textAlign: 'center' }}>
         {L(lang, 'Cut wastage, expiry and dead stock. Earn more profit.', 'खराबी, एक्सपायरी और रुका माल घटाएँ। मुनाफ़ा बढ़ाएँ।')}
       </div>
@@ -143,8 +143,8 @@ export default function LoginSetupScreen({ lang, setLang, onAuthenticated }) {
           <div className="alert a-blue" style={{ textAlign: 'left' }}>
             {L(
               lang,
-              'Right now StockSaathi helps small shop owners reduce wastage, expiry and dead stock. This section will open once shops near you are using the app.',
-              'अभी स्टॉक साथी छोटे दुकानदारों की खराबी, एक्सपायरी और रुके माल को कम करने में मदद करता है। आपके आस-पास की दुकानें जुड़ने पर यह हिस्सा खुलेगा।',
+              'Right now StockSense helps small shop owners reduce wastage, expiry and dead stock. This section will open once shops near you are using the app.',
+              'अभी स्टॉकसेंस छोटे दुकानदारों की खराबी, एक्सपायरी और रुके माल को कम करने में मदद करता है। आपके आस-पास की दुकानें जुड़ने पर यह हिस्सा खुलेगा।',
             )}
           </div>
         </div>
@@ -158,7 +158,7 @@ export default function LoginSetupScreen({ lang, setLang, onAuthenticated }) {
         {header}
         <button className="back-btn" onClick={() => go('role')}>‹ {L(lang, 'Back', 'वापस')}</button>
         <div className="sec">
-          {role.icon} {L(lang, `What StockSaathi does for you`, 'स्टॉक साथी आपके लिए क्या करेगा')}
+          {role.icon} {L(lang, `What StockSense does for you`, 'स्टॉकसेंस आपके लिए क्या करेगा')}
         </div>
         {(BENEFITS[role.shopType] || []).map(([icon, en, hi]) => (
           <div key={en} className="card row">
@@ -228,7 +228,7 @@ export default function LoginSetupScreen({ lang, setLang, onAuthenticated }) {
           </span>
         </label>
         <button className="btn" disabled={busy || !consent} onClick={handleRegister}>
-          {busy ? '…' : L(lang, 'Start using StockSaathi', 'स्टॉक साथी शुरू करें')}
+          {busy ? '…' : L(lang, 'Start using StockSense', 'स्टॉकसेंस शुरू करें')}
         </button>
       </div>
     );
@@ -262,7 +262,7 @@ export default function LoginSetupScreen({ lang, setLang, onAuthenticated }) {
         {L(lang, 'Try the demo pharmacy', 'डेमो मेडिकल स्टोर देखें')}
       </button>
       <div className="meta" style={{ marginTop: 8 }}>
-        {L(lang, 'Forgot PIN? Ask the StockSaathi team to reset it.', 'PIN भूल गए? स्टॉक साथी टीम से रीसेट करवाएँ।')}
+        {L(lang, 'Forgot PIN? Ask the StockSense team to reset it.', 'PIN भूल गए? स्टॉकसेंस टीम से रीसेट करवाएँ।')}
       </div>
     </div>
   );

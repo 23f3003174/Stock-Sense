@@ -1,6 +1,6 @@
 {
-  "name": "StockSaathi — स्टॉक साथी",
-  "short_name": "StockSaathi",
+  "name": "StockSense — स्टॉकसेंस",
+  "short_name": "StockSense",
   "description": "Voice-first, weather-aware inventory assistant for India's small retailers",
   "start_url": "/",
   "display": "standalone",
