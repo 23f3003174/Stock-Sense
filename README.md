@@ -32,15 +32,38 @@ uv run python -m app.admin reset-pin 9876543210 4321
 uv run python -m app.admin list-shops
 ```
 
-## Deploy (so owners can use it on their phones)
+## Put it online for free (PythonAnywhere, no card needed)
 
-The repo has a `Dockerfile` (builds the React app and serves it from FastAPI) and a `render.yaml`.
+PythonAnywhere's free plan keeps files on disk, so the SQLite database (all shops' data) survives restarts. The app runs there through `backend/wsgi.py`. The built screens are committed in `frontend/dist`, so the host needs no Node.js.
 
-1. Sign in at render.com with GitHub → **New + → Blueprint** → pick this repo → **Apply**.
-2. It creates one web service with a 1 GB disk at `/data` for the SQLite database. The disk needs Render's paid Starter plan; **without a disk every restart wipes all shops' data.**
-3. Open the `https://….onrender.com` link on a phone. HTTPS is needed for the microphone and "Add to Home screen".
+1. Sign up for a free **Beginner** account at pythonanywhere.com. Your username becomes the link: `https://USERNAME.pythonanywhere.com`. Pick something like `stocksaathi`.
+2. **Consoles → Bash**, then run:
+   ```bash
+   git clone https://github.com/23f3003174/Stock-Saathi.git
+   mkvirtualenv --python=/usr/bin/python3.11 stocksaathi
+   pip install -r Stock-Saathi/backend/requirements.txt
+   ```
+3. **Web → Add a new web app → Manual configuration → Python 3.11**.
+4. On the Web tab, set **Virtualenv** to `/home/USERNAME/.virtualenvs/stocksaathi`.
+5. Click the **WSGI configuration file** link, delete everything in it, and paste this (with your username):
+   ```python
+   import sys
+   path = "/home/USERNAME/Stock-Saathi/backend"
+   if path not in sys.path:
+       sys.path.insert(0, path)
+   from wsgi import application
+   ```
+6. Turn on **Force HTTPS** (the microphone needs HTTPS), click **Reload**, and open `https://USERNAME.pythonanywhere.com`.
 
-Set `STOCKSAATHI_DEMO=0` to start without the demo pharmacy.
+Keep it running:
+- **Once a month**, open the Web tab and click **"Run until 1 month from today"**. Free web apps stop if you don't.
+- **Update** after a new push: in a Bash console run `cd Stock-Saathi && git pull`, then **Reload** on the Web tab.
+- **Back up** the data now and then: **Files** → `Stock-Saathi/backend/stocksaathi.db` → download.
+- Free accounts can only reach some websites. If live weather is blocked, the app uses its stored weather instead.
+
+**Tonight, with no sign-up (backup):** run the app on your laptop (`uv run uvicorn app.main:app --port 8000` in `backend/`) and share it with a free Cloudflare quick tunnel: `cloudflared tunnel --url http://localhost:8000`. It prints an `https://….trycloudflare.com` link that works on any phone while the laptop is on. The link changes each time.
+
+**Paid option later:** `Dockerfile` + `render.yaml` deploy to Render with a persistent disk (Starter plan).
 
 ## Architecture
 

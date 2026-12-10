@@ -11,6 +11,9 @@ __pycache__/
 # Node / Frontend
 node_modules/
 dist/
+# The built app is committed so free hosts without Node.js can serve it.
+# Rebuild (npm run build) before committing frontend changes.
+!frontend/dist/
 .vite/
 *.local
 

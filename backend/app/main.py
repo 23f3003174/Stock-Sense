@@ -15,17 +15,25 @@ from app.seed import ensure_demo_pin, seed_database
 from app.services.categories import migrate_to_use_based_categories
 
 
-@asynccontextmanager
-async def lifespan(_: FastAPI):
+def prepare_database() -> None:
+    """Create tables, add the demo shop (unless STOCKSAATHI_DEMO=0) and run upgrades.
+
+    Safe to run on every start. Called by the FastAPI lifespan, and directly by wsgi.py
+    on hosts that run the app through WSGI (PythonAnywhere), where lifespan doesn't run.
+    """
     with db_session() as conn:
         init_db(conn)
         # The demo pharmacy (phone 98290 12345, PIN 1234) is for showing the app.
-        # Set STOCKSAATHI_DEMO=0 to start with an empty database.
         if os.environ.get("STOCKSAATHI_DEMO", "1") != "0":
             seed_database(conn)
             ensure_demo_pin(conn)
         # Upgrade databases created before use-based categories (no-op once done).
         migrate_to_use_based_categories(conn)
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    prepare_database()
     yield
 
 
