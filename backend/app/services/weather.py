@@ -142,7 +142,7 @@ def get_weather_and_tips(
         for p in products:
             if p["category"] in boosted_categories:
                 have = float(p["have_qty"])
-                target = max(int(have * 2), 15) if p["category"] != "Electrolytes" else max(int(have * 2.5), 60)
+                target = max(int(have * 2), 15) if p["category"] != "ORS & Electrolytes" else max(int(have * 2.5), 60)
                 add_qty = max(0, int(target - have))
                 if add_qty > 0:
                     suggested_items.append(

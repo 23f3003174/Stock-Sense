@@ -10,6 +10,7 @@ from fastapi.staticfiles import StaticFiles
 from app.db import db_session, init_db
 from app.routers.api import router as api_router
 from app.seed import seed_database
+from app.services.categories import migrate_to_use_based_categories
 
 
 @asynccontextmanager
@@ -17,6 +18,8 @@ async def lifespan(_: FastAPI):
     with db_session() as conn:
         init_db(conn)
         seed_database(conn)
+        # Upgrade databases created before use-based categories (no-op once done).
+        migrate_to_use_based_categories(conn)
     yield
 
 

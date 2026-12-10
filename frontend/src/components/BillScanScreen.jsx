@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { apiPost } from '../api';
 import { t } from '../i18n';
+import CategorySelect from './CategorySelect.jsx';
 
 const SAMPLE_BILL = `GUPTA PHARMA DISTRIBUTORS
 INV 4471 · 08/12/2026
@@ -47,7 +48,7 @@ export default function BillScanScreen({ lang, shopId, onBack, onDone, showToast
         date: parsed.date,
         items: parsed.items.map((x) => ({
           product_name: x.product_name,
-          category: x.category || 'Tablets',
+          category: x.category || '',
           unit: x.unit || 'strip',
           batch_no: x.batch_no,
           expiry_date: x.expiry_date,
@@ -109,6 +110,12 @@ export default function BillScanScreen({ lang, shopId, onBack, onDone, showToast
                       value={it.product_name}
                       onChange={(e) => updateRow(idx, 'product_name', e.target.value)}
                       style={{ width: 92, border: 'none', background: 'transparent', fontWeight: 600 }}
+                    />
+                    <CategorySelect
+                      shopId={shopId}
+                      value={it.category}
+                      onChange={(v) => updateRow(idx, 'category', v)}
+                      style={{ width: 92, fontSize: 10, border: 'none', background: 'transparent', color: 'var(--muted)' }}
                     />
                   </td>
                   <td>

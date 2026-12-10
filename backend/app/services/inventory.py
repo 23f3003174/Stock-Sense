@@ -5,6 +5,7 @@ from datetime import date, timedelta
 from typing import Any
 
 from app.schemas import ProductBatchCreate, SaleCreateRequest, UnmetRequestCreate
+from app.services.categories import resolve_category
 from app.services.expiry import classify_batch, parse_expiry_date
 
 
@@ -151,7 +152,7 @@ def add_product_batch(
         conn,
         req.shop_id,
         req.product_name,
-        req.category,
+        resolve_category(req.product_name, req.category),
         req.unit,
         req.barcode,
         req.mrp or round(req.purchase_price * 1.18, 2),

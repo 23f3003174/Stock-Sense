@@ -304,3 +304,87 @@ def test_delete_shop_data_erases_shop_and_owner(isolated_db: Path):
     with db_session(isolated_db) as conn:
         assert conn.execute("SELECT COUNT(*) FROM products WHERE shop_id = 1").fetchone()[0] == 0
         assert conn.execute("SELECT COUNT(*) FROM suppliers WHERE shop_id = 1").fetchone()[0] == 0
+
+
+def test_products_are_classified_by_use_not_dosage_form():
+    from app.services.categories import classify_product, resolve_category
+
+    assert classify_product("Dolo 650") == "Fever & Pain"
+    assert classify_product("Paracetamol 650") == "Fever & Pain"
+    assert classify_product("Pan 40") == "Stomach & Digestion"
+    assert classify_product("Azithral 500") == "Antibiotics"
+    assert classify_product("Benadryl Syrup 100ml") == "Cough & Cold"
+    assert classify_product("Cetirizine 10") == "Allergy"
+    assert classify_product("ORS Powder") == "ORS & Electrolytes"
+    assert classify_product("Odomos Cream") == "Mosquito Repellents"
+    assert classify_product("Ivermectin (Vet) 10ml") == "Vet Medicines"
+    assert classify_product("Cold drink 750ml") == "Beverages"
+    assert classify_product("Front doors") == "General"  # "ors" only matches as a whole word
+    assert classify_product("Some Unknown Brand") == "General"
+    # An old dosage-form value is replaced; a real choice by the owner is kept
+    assert resolve_category("Dolo 650", "Tablets") == "Fever & Pain"
+    assert resolve_category("Dolo 650", "Cough & Cold") == "Cough & Cold"
+    assert resolve_category("Unknown Gel", "Topicals") == "General"
+
+
+def test_rain_boosts_fever_medicine_but_not_antacids(isolated_db: Path):
+    with db_session(isolated_db) as conn:
+        fc = generate_buy_suggestions(conn, 1, horizon_days=7, today=date(2026, 12, 10))
+        by_name = {s["product_name"]: s for s in fc["suggestions"]}
+        assert "Rain" in by_name["Paracetamol 650"]["reason"]
+        assert "Rain" not in by_name["Pan 40"]["reason"]
+        assert "Rain" not in by_name["Azithral 500"]["reason"]
+
+
+def test_existing_database_is_upgraded_to_use_based_categories(isolated_db: Path):
+    import json
+    from app.services.categories import migrate_to_use_based_categories
+
+    with db_session(isolated_db) as conn:
+        # Simulate a database created before this change
+        conn.execute("UPDATE products SET category = 'Tablets' WHERE name IN ('Pan 40', 'Dolo 650')")
+        conn.execute("UPDATE products SET category = 'Electrolytes' WHERE name = 'ORS Powder'")
+        conn.execute("DELETE FROM weather_rules")
+        conn.execute(
+            "INSERT INTO weather_rules (shop_type, condition, threshold, product_categories, message) "
+            "VALUES ('pharmacy', 'rain_or_humidity', 80, ?, 'old rule')",
+            (json.dumps(["Electrolytes", "Tablets"]),),
+        )
+        res = migrate_to_use_based_categories(conn)
+        assert res["products_recategorised"] == 3
+        assert res["weather_rules_replaced"] > 0
+        cats = dict(conn.execute("SELECT name, category FROM products").fetchall())
+        assert cats["Pan 40"] == "Stomach & Digestion"
+        assert cats["Dolo 650"] == "Fever & Pain"
+        assert cats["ORS Powder"] == "ORS & Electrolytes"
+        # Running again changes nothing
+        assert migrate_to_use_based_categories(conn) == {"products_recategorised": 0, "weather_rules_replaced": 0}
+
+
+def test_new_product_from_voice_gets_a_use_based_category(isolated_db: Path):
+    with TestClient(app) as client:
+        vp = client.post("/api/voice/parse", json={
+            "shop_id": 1, "transcript": "Crocin Advance, 10 patte, batch CR01, expiry 05/2028, rate 20",
+        }).json()
+        assert vp["extracted"]["category"] == "Fever & Pain"
+        cats = client.get("/api/categories/1").json()
+        assert "Fever & Pain" in cats["categories"]
+
+
+def test_voice_matcher_ignores_quantities_units_and_forms(isolated_db: Path):
+    from app.services.voice_ocr import fuzzy_match_product
+
+    with db_session(isolated_db) as conn:
+        def match(text):
+            m, score = fuzzy_match_product(conn, 1, text)
+            return (m["name"] if m else None), score
+
+        # New medicines must not be pre-filled as an existing product
+        assert match("Crocin Advance, 10 patte")[0] is None          # was "Cetirizine 10"
+        assert match("Ascoril syrup 5 bottle")[0] is None            # was "Benadryl Syrup 100ml"
+        # Same brand, different strength: guessed but flagged for checking (< 0.75)
+        name, score = match("Pan D 10 patte")
+        assert name == "Pan 40" and score < 0.75
+        # Real matches still work
+        assert match("Dolo 650 2 patte becha")[0] == "Dolo 650"
+        assert match("Benadryl syrup 2 bottle")[0] == "Benadryl Syrup 100ml"

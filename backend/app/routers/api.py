@@ -25,6 +25,7 @@ from app.schemas import (
     VerifyOtpRequest,
     VoiceParseRequest,
 )
+from app.services.categories import CATEGORIES_BY_SHOP_TYPE, GENERAL
 from app.services.expiry import create_return_claim, get_expiry_summary, parse_expiry_date
 from app.services.forecasting import generate_buy_suggestions
 from app.services.inventory import (
@@ -250,6 +251,14 @@ def list_inventory(
             ).fetchall()
         ]
         return {"items": items, "categories": cats}
+
+
+@router.get("/categories/{shop_id}")
+def list_categories(shop_id: int) -> dict[str, Any]:
+    """Use-based categories for this shop's type (what an item treats/is used for)."""
+    with db_session() as conn:
+        shop = _get_shop_context(conn, shop_id)
+        return {"shop_type": shop["type"], "categories": CATEGORIES_BY_SHOP_TYPE.get(shop["type"], [GENERAL])}
 
 
 @router.get("/products/{shop_id}/lookup")
