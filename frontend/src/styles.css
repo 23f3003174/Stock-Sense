@@ -93,7 +93,9 @@ body {
   .phone {
     max-width: 100%;
     height: 100vh;
+    height: 100dvh; /* excludes the phone browser's address bar, so the tab bar stays visible */
     max-height: none;
+    min-height: 0;
     border: none;
     border-radius: 0;
   }
