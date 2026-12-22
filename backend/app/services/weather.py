@@ -1,9 +1,13 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
+
+from app.clock import today_ist
+from app.seed import is_demo_shop
 
 import httpx
 
@@ -12,53 +16,95 @@ def _location_key(lat: float, lng: float) -> str:
     return f"{lat:.2f},{lng:.2f}"
 
 
+HISTORY_DAYS = 92  # past weather too, so the model can learn how weather moves this shop's sales
+_REFETCH_HOURS = 6
+
+
+def _open_meteo_url(lat: float, lng: float) -> str:
+    return (
+        "https://api.open-meteo.com/v1/forecast"
+        f"?latitude={lat}&longitude={lng}"
+        "&daily=temperature_2m_min,temperature_2m_max,precipitation_sum,relative_humidity_2m_mean"
+        f"&forecast_days=7&past_days={HISTORY_DAYS}&timezone=Asia/Kolkata"
+    )
+
+
+def _store_daily(conn: sqlite3.Connection, loc_key: str, data: dict[str, Any]) -> int:
+    """Save the days that have complete readings. Missing readings are skipped, not invented."""
+    daily = data.get("daily", {})
+    columns = [
+        daily.get(k, [])
+        for k in ("time", "temperature_2m_min", "temperature_2m_max", "precipitation_sum", "relative_humidity_2m_mean")
+    ]
+    today = today_ist().isoformat()
+    stored = 0
+    for d_str, tmin, tmax, rain, hum in zip(*columns):
+        if tmin is None or tmax is None or rain is None or hum is None:
+            continue
+        conn.execute(
+            """
+            INSERT INTO weather_daily (location_key, date, temp_min, temp_max, rain_mm, humidity, aqi, is_forecast)
+            VALUES (?, ?, ?, ?, ?, ?, 90, ?)
+            ON CONFLICT(location_key, date) DO UPDATE SET
+                temp_min = excluded.temp_min,
+                temp_max = excluded.temp_max,
+                rain_mm = excluded.rain_mm,
+                humidity = excluded.humidity,
+                is_forecast = excluded.is_forecast
+            """,
+            (loc_key, d_str, float(tmin), float(tmax), float(rain), float(hum), int(d_str >= today)),
+        )
+        stored += 1
+    return stored
+
+
 async def refresh_weather_from_open_meteo(
     conn: sqlite3.Connection,
     lat: float,
     lng: float,
 ) -> dict[str, Any]:
-    """Fetch 7-day forecast from Open-Meteo (free, no API key). Falls back to cached rows offline."""
-    loc_key = _location_key(lat, lng)
-    url = (
-        "https://api.open-meteo.com/v1/forecast"
-        f"?latitude={lat}&longitude={lng}"
-        "&daily=temperature_2m_min,temperature_2m_max,precipitation_sum,relative_humidity_2m_mean"
-        "&forecast_days=7&timezone=Asia/Kolkata"
-    )
+    """Fetch forecast + recent history from Open-Meteo (free, no API key). Keeps stored rows if offline."""
     try:
-        async with httpx.AsyncClient(timeout=4.0) as client:
-            resp = await client.get(url)
+        async with httpx.AsyncClient(timeout=6.0) as client:
+            resp = await client.get(_open_meteo_url(lat, lng))
             resp.raise_for_status()
-            data = resp.json()
-            daily = data.get("daily", {})
-            dates = daily.get("time", [])
-            tmins = daily.get("temperature_2m_min", [])
-            tmaxs = daily.get("temperature_2m_max", [])
-            rains = daily.get("precipitation_sum", [])
-            hums = daily.get("relative_humidity_2m_mean", [])
-            for i, d_str in enumerate(dates):
-                conn.execute(
-                    """
-                    INSERT INTO weather_daily (location_key, date, temp_min, temp_max, rain_mm, humidity, aqi, is_forecast)
-                    VALUES (?, ?, ?, ?, ?, ?, 90, 1)
-                    ON CONFLICT(location_key, date) DO UPDATE SET
-                        temp_min = excluded.temp_min,
-                        temp_max = excluded.temp_max,
-                        rain_mm = excluded.rain_mm,
-                        humidity = excluded.humidity
-                    """,
-                    (
-                        loc_key,
-                        d_str,
-                        float(tmins[i]) if i < len(tmins) else 15.0,
-                        float(tmaxs[i]) if i < len(tmaxs) else 28.0,
-                        float(rains[i]) if i < len(rains) else 0.0,
-                        float(hums[i]) if i < len(hums) and hums[i] is not None else 60.0,
-                    ),
-                )
-            return {"source": "open-meteo", "days_updated": len(dates)}
-    except Exception:
+            return {"source": "open-meteo", "days_updated": _store_daily(conn, _location_key(lat, lng), resp.json())}
+    except (httpx.HTTPError, ValueError):
         return {"source": "offline-cache", "days_updated": 0}
+
+
+def ensure_recent_weather(conn: sqlite3.Connection, shop_id: int) -> None:
+    """Fetch weather for the shop's area if it hasn't been tried in the last few hours, so the
+    owner never has to press "refresh". Turn off with STOCKSENSE_LIVE_WEATHER=0."""
+    if os.environ.get("STOCKSENSE_LIVE_WEATHER", "1") == "0":
+        return
+    shop = conn.execute("SELECT lat, lng FROM shops WHERE id = ?", (shop_id,)).fetchone()
+    if not shop:
+        return
+    lat, lng = float(shop["lat"]), float(shop["lng"])
+    # 0,0 = the owner didn't share a location. The demo shop keeps its sample weather.
+    if (lat == 0 and lng == 0) or is_demo_shop(conn, shop_id):
+        return
+    key = _location_key(lat, lng)
+    row = conn.execute("SELECT attempted_at FROM weather_fetches WHERE location_key = ?", (key,)).fetchone()
+    now = datetime.now(timezone.utc)
+    if row and now - datetime.fromisoformat(row["attempted_at"]) < timedelta(hours=_REFETCH_HOURS):
+        return
+    data = None
+    try:
+        resp = httpx.get(_open_meteo_url(lat, lng), timeout=4.0)
+        resp.raise_for_status()
+        data = resp.json()
+    except (httpx.HTTPError, ValueError):
+        pass  # offline or blocked by the host: keep using stored weather, try again later
+    conn.execute(
+        "INSERT INTO weather_fetches (location_key, attempted_at) VALUES (?, ?) "
+        "ON CONFLICT(location_key) DO UPDATE SET attempted_at = excluded.attempted_at",
+        (key, now.isoformat()),
+    )
+    if data:
+        _store_daily(conn, key, data)
+    conn.commit()  # don't hold the database while the model is being fitted
 
 
 def get_weather_and_tips(
@@ -66,7 +112,7 @@ def get_weather_and_tips(
     shop_id: int,
     today: date | None = None,
 ) -> dict[str, Any]:
-    ref = today or date.today()
+    ref = today or today_ist()
     shop = conn.execute("SELECT id, type, lat, lng, address FROM shops WHERE id = ?", (shop_id,)).fetchone()
     if not shop:
         raise ValueError(f"Shop {shop_id} not found")
@@ -126,36 +172,6 @@ def get_weather_and_tips(
             )
             boosted_categories.update(cats)
 
-    # Stock-level suggestions (never treatment advice)
-    suggested_items: list[dict[str, Any]] = []
-    if boosted_categories:
-        products = conn.execute(
-            """
-            SELECT p.id, p.name, p.category, p.unit, COALESCE(SUM(b.qty), 0) AS have_qty
-            FROM products p
-            LEFT JOIN batches b ON b.product_id = p.id AND b.qty > 0 AND b.expiry_date >= ?
-            WHERE p.shop_id = ?
-            GROUP BY p.id
-            """,
-            (ref.isoformat(), shop_id),
-        ).fetchall()
-        for p in products:
-            if p["category"] in boosted_categories:
-                have = float(p["have_qty"])
-                target = max(int(have * 2), 15) if p["category"] != "ORS & Electrolytes" else max(int(have * 2.5), 60)
-                add_qty = max(0, int(target - have))
-                if add_qty > 0:
-                    suggested_items.append(
-                        {
-                            "product_id": p["id"],
-                            "product_name": p["name"],
-                            "unit": p["unit"],
-                            "have_qty": have,
-                            "suggested_total": target,
-                            "add_qty": add_qty,
-                        }
-                    )
-
     return {
         "location": shop["address"],
         "days": days,
@@ -167,6 +183,6 @@ def get_weather_and_tips(
         },
         "has_forecast": bool(days),
         "triggered_tips": triggered_tips,
-        "suggested_items": suggested_items,
+        "categories": sorted(boosted_categories),
         "disclaimer": "Suggestions cover stock levels only, never medical treatment advice.",
     }

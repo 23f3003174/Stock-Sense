@@ -484,3 +484,55 @@ th { font-size: 11px; color: var(--muted); }
 
 .health-card { cursor: pointer; border-left: 4px solid var(--red); }
 .health-card .v { font-size: 20px; font-weight: 800; }
+
+/* Profit plan */
+.plan-total {
+  display: flex;
+  gap: 16px;
+  padding: 14px;
+  margin-bottom: 12px;
+  border-radius: 14px;
+  background: var(--brand);
+  color: #fff;
+  font-size: 12px;
+  line-height: 1.35;
+}
+.plan-total > div { flex: 1; }
+.plan-total .v { font-size: 24px; font-weight: 800; font-variant-numeric: tabular-nums; }
+.plan-step.first { border-color: var(--brand); }
+.plan-head {
+  all: unset;
+  box-sizing: border-box;
+  cursor: pointer;
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  width: 100%;
+  min-height: 44px;
+}
+.plan-head:focus-visible, .role-card:focus-visible { outline: 3px solid var(--blue); outline-offset: 2px; }
+.plan-num {
+  flex: none;
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  background: var(--brand-2);
+  color: var(--brand);
+  font-weight: 800;
+  text-align: center;
+  line-height: 26px;
+  font-size: 14px;
+}
+.plan-step.first .plan-num { background: var(--brand); color: #fff; }
+.plan-value { display: block; color: var(--green); font-weight: 700; font-size: 14px; }
+.plan-body { padding: 8px 0 0 36px; font-size: 14px; line-height: 1.45; }
+.plan-body p { margin: 0 0 6px; }
+.plan-body ol { margin: 8px 0 10px; padding-left: 18px; }
+.plan-item { border-top: 1px solid var(--line); padding: 7px 0; }
+.plan-verdict { font-size: 18px; font-weight: 800; margin: 4px 0 6px; }
+.plan-verdict.good { color: var(--green); }
+.plan-verdict.bad { color: var(--red); }
+.plan-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.plan-table td { padding: 5px 0; border-top: 1px solid var(--line); }
+.plan-table .num { text-align: right; padding-left: 10px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.btn.plain { background: transparent; color: var(--muted); }

@@ -1,43 +1,78 @@
 from __future__ import annotations
 
 import json
+import random
 import sqlite3
 from datetime import date, timedelta
 
+from app.clock import today_ist
 from app.auth import hash_pin
 from app.services.categories import insert_default_weather_rules
 
 # Demo shop login: phone 98290 12345, PIN 1234. Real owners create their own shop.
 DEMO_PIN = "1234"
+DEMO_PHONE = "+919829012345"
+# A point in the open sea, so the demo's sample weather can never be a real shop's weather
+DEMO_LOCATION = (0.01, 0.01)
+DEMO_LOCATION_KEY = "0.01,0.01"
+SAMPLE_SOURCE = "Sample data"
 
 
 def ensure_demo_pin(conn: sqlite3.Connection) -> None:
     """Databases created before PIN login: give the demo owner the demo PIN so it can log in."""
     conn.execute(
-        "UPDATE users SET pin_hash = ? WHERE phone = '+919829012345' AND pin_hash = ''",
-        (hash_pin(DEMO_PIN),),
+        "UPDATE users SET pin_hash = ? WHERE phone = ? AND pin_hash = ''",
+        (hash_pin(DEMO_PIN), DEMO_PHONE),
     )
+
+
+def is_demo_shop(conn: sqlite3.Connection, shop_id: int) -> bool:
+    row = conn.execute(
+        "SELECT u.phone FROM shops s JOIN users u ON u.id = s.owner_id WHERE s.id = ?", (shop_id,)
+    ).fetchone()
+    return bool(row) and row["phone"] == DEMO_PHONE
+
+
+def refresh_demo_if_stale(conn: sqlite3.Connection, today: date | None = None, max_age_days: int = 2) -> None:
+    """Rebuild the demo shop when its sample data is a few days old. Otherwise its return
+    deadlines pass and its sales stop, and the demo no longer shows what the app does."""
+    ref = today or today_ist()
+    row = conn.execute(
+        """SELECT s.id, u.id AS user_id, (SELECT MAX(date) FROM demo_seed) AS seeded
+           FROM shops s JOIN users u ON u.id = s.owner_id WHERE u.phone = ?""",
+        (DEMO_PHONE,),
+    ).fetchone()
+    if row is None or (row["seeded"] and (ref - date.fromisoformat(row["seeded"])).days <= max_age_days):
+        return
+    conn.execute("DELETE FROM shops WHERE id = ?", (row["id"],))
+    # The first version labelled its sample prices with official names; remove those too
+    conn.execute(
+        "DELETE FROM price_points WHERE source IN (?, 'Agmarknet', 'e-NAM', 'Consumer Affairs')", (SAMPLE_SOURCE,)
+    )
+    conn.execute("DELETE FROM weather_daily WHERE location_key = ?", (DEMO_LOCATION_KEY,))
+    _seed_demo_shop(conn, int(row["user_id"]), ref)
 
 
 def seed_database(conn: sqlite3.Connection, reference_date: date | None = None) -> None:
-    """Populate realistic sample data matching 03_Prototype.html & 02_Core_Functionality.md if empty."""
-    existing = conn.execute("SELECT COUNT(*) FROM shops").fetchone()[0]
-    if existing > 0:
+    """Add the weather rules and a realistic demo pharmacy to an empty database."""
+    if conn.execute("SELECT COUNT(*) FROM shops").fetchone()[0] > 0:
         return
-
-    today = reference_date or date.today()
-
-    # 1. User & Shop (Ramesh ji, Sharma Medical Store, Jaipur)
+    today = reference_date or today_ist()
+    if conn.execute("SELECT COUNT(*) FROM weather_rules").fetchone()[0] == 0:
+        insert_default_weather_rules(conn)
     consent = json.dumps({"shared_model": True, "analytics": True, "accepted_at": today.isoformat()})
     cur = conn.execute(
         "INSERT INTO users (phone, name, language, consent_flags, pin_hash) VALUES (?, ?, ?, ?, ?)",
-        ("+919829012345", "Ramesh Sharma", "hi", consent, hash_pin(DEMO_PIN)),
+        (DEMO_PHONE, "Ramesh Sharma", "hi", consent, hash_pin(DEMO_PIN)),
     )
-    user_id = cur.lastrowid
+    _seed_demo_shop(conn, int(cur.lastrowid), today)
+    conn.commit()
 
+
+def _seed_demo_shop(conn: sqlite3.Connection, user_id: int, today: date) -> None:
     cur = conn.execute(
         "INSERT INTO shops (owner_id, name, type, lat, lng, address) VALUES (?, ?, ?, ?, ?, ?)",
-        (user_id, "Sharma Medical Store", "pharmacy", 26.9124, 75.7873, "Sector 12, Jaipur, Rajasthan"),
+        (user_id, "Sharma Medical Store", "pharmacy", *DEMO_LOCATION, "Sector 12, Jaipur, Rajasthan"),
     )
     shop_id = cur.lastrowid
 
@@ -81,7 +116,7 @@ def seed_database(conn: sqlite3.Connection, reference_date: date | None = None) 
         )
         product_ids[p[0]] = c.lastrowid
 
-    # 4. Batches — relative to today so expiry & return states match prototype
+    # 4. Batches — relative to today so every expiry & return state is shown
     # Return window for Gupta & Mehta = 90 days.
     # Expired 78 days ago -> 12 days left to return.
     # Expired 50 days ago -> 40 days left to return.
@@ -124,7 +159,7 @@ def seed_database(conn: sqlite3.Connection, reference_date: date | None = None) 
         )
         batch_ids[bno] = c.lastrowid
 
-    # 5. Historical sales (last 90 days) so Demand Forecasting v1/v2 has rich history
+    # 5. Two months of daily sales
     sale_profiles = [
         ("OR882", 3.5, 21.0),
         ("PC65", 3.0, 30.0),
@@ -135,27 +170,54 @@ def seed_database(conn: sqlite3.Connection, reference_date: date | None = None) 
         ("CT55", 1.8, 22.0),
         ("IV310", 0.15, 95.0),
     ]
-    for day_offset in range(60, 0, -2):
-        sale_day = (today - timedelta(days=day_offset)).isoformat()
-        sale_cur = conn.execute("INSERT INTO sales (shop_id, date, total) VALUES (?, ?, ?)", (shop_id, sale_day, 0.0))
-        sale_id = sale_cur.lastrowid
-        sale_total = 0.0
+    # A fixed random seed: varied like real sales, but the same demo every time
+    rng = random.Random(7)
+    for day_offset in range(60, 0, -1):
+        day = today - timedelta(days=day_offset)
+        cur = conn.execute("INSERT INTO sales (shop_id, date, total) VALUES (?, ?, 0)", (shop_id, day.isoformat()))
+        busy = {5: 1.25, 6: 0.6}.get(day.weekday(), 1.0)  # busier Saturdays, half-day Sundays
+        total = 0.0
         for bno, avg_daily, price in sale_profiles:
-            qty = max(0, round(avg_daily * 2))
-            if bno == "IV310" and day_offset % 14 != 0:
-                qty = 0
-            if qty > 0:
+            mean = avg_daily * busy
+            # Poisson: count arrivals until one unit of time has passed
+            qty, t = 0, rng.expovariate(1.0)
+            while t < mean:
+                qty += 1
+                t += rng.expovariate(1.0)
+            if qty:
                 conn.execute(
                     "INSERT INTO sale_items (sale_id, batch_id, qty, price) VALUES (?, ?, ?, ?)",
-                    (sale_id, batch_ids[bno], qty, price),
+                    (cur.lastrowid, batch_ids[bno], qty, price),
                 )
-                sale_total += qty * price
-        conn.execute("UPDATE sales SET total = ? WHERE id = ?", (round(sale_total, 2), sale_id))
+                total += qty * price
+        conn.execute("UPDATE sales SET total = ? WHERE id = ?", (round(total, 2), cur.lastrowid))
 
-    # 6. Weather Rules (F8): keyed to use-based categories (see services/categories.py)
-    insert_default_weather_rules(conn)
+    # 6. Older, sold-out deliveries of Dolo from both distributors, at different prices
+    for supplier, days_ago, qty, price in (
+        ("Mehta Distributors", 75, 60, 24.5), ("Gupta Pharma Distributors", 40, 60, 28.0),
+    ):
+        day = (today - timedelta(days=days_ago)).isoformat()
+        b = conn.execute(
+            """INSERT INTO batches (product_id, supplier_id, batch_no, expiry_date, qty, purchase_price, received_at)
+               VALUES (?, ?, ?, ?, 0, ?, ?)""",
+            (product_ids["Dolo 650"], supplier_ids[supplier], f"DL{days_ago}",
+             (today + timedelta(days=300)).isoformat(), price, day),
+        )
+        pu = conn.execute(
+            "INSERT INTO purchases (shop_id, supplier_id, date, total) VALUES (?, ?, ?, ?)",
+            (shop_id, supplier_ids[supplier], day, qty * price),
+        )
+        conn.execute(
+            "INSERT INTO purchase_items (purchase_id, batch_id, qty, price) VALUES (?, ?, ?, ?)",
+            (pu.lastrowid, b.lastrowid, qty, price),
+        )
+    for days_ago in (3, 8, 9, 15):
+        conn.execute(
+            "INSERT INTO unmet_requests (shop_id, item_text, date) VALUES (?, 'Crocin Advance', ?)",
+            (shop_id, (today - timedelta(days=days_ago)).isoformat()),
+        )
 
-    # 7. Default offline 7-day Jaipur weather forecast (matches prototype Fri rain + temp drop)
+    # 7. Default offline 7-day Jaipur weather forecast (rain and a temperature drop mid-week)
     weather_days = [
         (0, 14.0, 27.0, 0.0, 48.0, 95),
         (1, 13.0, 25.0, 1.2, 58.0, 110),
@@ -171,41 +233,41 @@ def seed_database(conn: sqlite3.Connection, reference_date: date | None = None) 
             """INSERT OR IGNORE INTO weather_daily
                (location_key, date, temp_min, temp_max, rain_mm, humidity, aqi, is_forecast)
                VALUES (?, ?, ?, ?, ?, ?, ?, 1)""",
-            ("26.91,75.79", d, tmin, tmax, rain, hum, aqi),
+            (DEMO_LOCATION_KEY, d, tmin, tmax, rain, hum, aqi),
         )
 
     # 8. Market Price Points (F12)
     price_rows = [
-        ("Onion", "Vegetables", "kg", "Jaipur", 28.0, "Agmarknet", (today - timedelta(days=6)).isoformat()),
-        ("Onion", "Vegetables", "kg", "Jaipur", 31.0, "e-NAM", today.isoformat()),
-        ("Onion", "Vegetables", "kg", "Jaipur", 34.0, "Consumer Affairs", today.isoformat()),
-        ("Tomato", "Vegetables", "kg", "Jaipur", 22.0, "Agmarknet", today.isoformat()),
-        ("Tomato", "Vegetables", "kg", "Jaipur", 26.0, "e-NAM", today.isoformat()),
-        ("Tomato", "Vegetables", "kg", "Jaipur", 30.0, "Owner Bill", today.isoformat()),
-        ("Potato", "Vegetables", "kg", "Jaipur", 18.0, "Agmarknet", today.isoformat()),
-        ("Potato", "Vegetables", "kg", "Jaipur", 20.0, "e-NAM", today.isoformat()),
-        ("Potato", "Vegetables", "kg", "Jaipur", 24.0, "Consumer Affairs", today.isoformat()),
-        ("Cauliflower", "Vegetables", "kg", "Jaipur", 20.0, "Agmarknet", today.isoformat()),
-        ("Cauliflower", "Vegetables", "kg", "Jaipur", 26.0, "e-NAM", today.isoformat()),
-        ("Cauliflower", "Vegetables", "kg", "Jaipur", 35.0, "Owner Bill", today.isoformat()),
-        ("Green chilli", "Vegetables", "kg", "Jaipur", 40.0, "Agmarknet", today.isoformat()),
-        ("Green chilli", "Vegetables", "kg", "Jaipur", 52.0, "e-NAM", today.isoformat()),
-        ("Green chilli", "Vegetables", "kg", "Jaipur", 60.0, "Consumer Affairs", today.isoformat()),
-        ("Sharbati Wheat", "Grains", "kg", "Jaipur", 29.0, "Agmarknet", today.isoformat()),
-        ("Sharbati Wheat", "Grains", "kg", "Jaipur", 32.0, "e-NAM", today.isoformat()),
-        ("Sharbati Wheat", "Grains", "kg", "Jaipur", 35.0, "Owner Bill", today.isoformat()),
-        ("Toor Dal", "Pulses", "kg", "Jaipur", 132.0, "Consumer Affairs", today.isoformat()),
-        ("Toor Dal", "Pulses", "kg", "Jaipur", 142.0, "e-NAM", today.isoformat()),
-        ("Toor Dal", "Pulses", "kg", "Jaipur", 154.0, "Owner Bill", today.isoformat()),
-        ("Mustard Oil", "Oil", "litre", "Jaipur", 142.0, "Consumer Affairs", today.isoformat()),
-        ("Mustard Oil", "Oil", "litre", "Jaipur", 152.0, "Owner Bill", today.isoformat()),
-        ("Mustard Oil", "Oil", "litre", "Jaipur", 164.0, "Agmarknet", today.isoformat()),
+        ("Onion", "Vegetables", "kg", "Jaipur", 28.0, SAMPLE_SOURCE, (today - timedelta(days=6)).isoformat()),
+        ("Onion", "Vegetables", "kg", "Jaipur", 31.0, SAMPLE_SOURCE, today.isoformat()),
+        ("Onion", "Vegetables", "kg", "Jaipur", 34.0, SAMPLE_SOURCE, today.isoformat()),
+        ("Tomato", "Vegetables", "kg", "Jaipur", 22.0, SAMPLE_SOURCE, today.isoformat()),
+        ("Tomato", "Vegetables", "kg", "Jaipur", 26.0, SAMPLE_SOURCE, today.isoformat()),
+        ("Tomato", "Vegetables", "kg", "Jaipur", 30.0, SAMPLE_SOURCE, today.isoformat()),
+        ("Potato", "Vegetables", "kg", "Jaipur", 18.0, SAMPLE_SOURCE, today.isoformat()),
+        ("Potato", "Vegetables", "kg", "Jaipur", 20.0, SAMPLE_SOURCE, today.isoformat()),
+        ("Potato", "Vegetables", "kg", "Jaipur", 24.0, SAMPLE_SOURCE, today.isoformat()),
+        ("Cauliflower", "Vegetables", "kg", "Jaipur", 20.0, SAMPLE_SOURCE, today.isoformat()),
+        ("Cauliflower", "Vegetables", "kg", "Jaipur", 26.0, SAMPLE_SOURCE, today.isoformat()),
+        ("Cauliflower", "Vegetables", "kg", "Jaipur", 35.0, SAMPLE_SOURCE, today.isoformat()),
+        ("Green chilli", "Vegetables", "kg", "Jaipur", 40.0, SAMPLE_SOURCE, today.isoformat()),
+        ("Green chilli", "Vegetables", "kg", "Jaipur", 52.0, SAMPLE_SOURCE, today.isoformat()),
+        ("Green chilli", "Vegetables", "kg", "Jaipur", 60.0, SAMPLE_SOURCE, today.isoformat()),
+        ("Sharbati Wheat", "Grains", "kg", "Jaipur", 29.0, SAMPLE_SOURCE, today.isoformat()),
+        ("Sharbati Wheat", "Grains", "kg", "Jaipur", 32.0, SAMPLE_SOURCE, today.isoformat()),
+        ("Sharbati Wheat", "Grains", "kg", "Jaipur", 35.0, SAMPLE_SOURCE, today.isoformat()),
+        ("Toor Dal", "Pulses", "kg", "Jaipur", 132.0, SAMPLE_SOURCE, today.isoformat()),
+        ("Toor Dal", "Pulses", "kg", "Jaipur", 142.0, SAMPLE_SOURCE, today.isoformat()),
+        ("Toor Dal", "Pulses", "kg", "Jaipur", 154.0, SAMPLE_SOURCE, today.isoformat()),
+        ("Mustard Oil", "Oil", "litre", "Jaipur", 142.0, SAMPLE_SOURCE, today.isoformat()),
+        ("Mustard Oil", "Oil", "litre", "Jaipur", 152.0, SAMPLE_SOURCE, today.isoformat()),
+        ("Mustard Oil", "Oil", "litre", "Jaipur", 164.0, SAMPLE_SOURCE, today.isoformat()),
         # Previous week's averages, so the week-over-week trend has something to compare to
-        ("Onion", "Vegetables", "kg", "Jaipur", 33.0, "Agmarknet", (today - timedelta(days=10)).isoformat()),
-        ("Tomato", "Vegetables", "kg", "Jaipur", 23.0, "Agmarknet", (today - timedelta(days=9)).isoformat()),
-        ("Potato", "Vegetables", "kg", "Jaipur", 20.7, "Agmarknet", (today - timedelta(days=9)).isoformat()),
-        ("Cauliflower", "Vegetables", "kg", "Jaipur", 28.5, "Agmarknet", (today - timedelta(days=11)).isoformat()),
-        ("Green chilli", "Vegetables", "kg", "Jaipur", 50.0, "Agmarknet", (today - timedelta(days=8)).isoformat()),
+        ("Onion", "Vegetables", "kg", "Jaipur", 33.0, SAMPLE_SOURCE, (today - timedelta(days=10)).isoformat()),
+        ("Tomato", "Vegetables", "kg", "Jaipur", 23.0, SAMPLE_SOURCE, (today - timedelta(days=9)).isoformat()),
+        ("Potato", "Vegetables", "kg", "Jaipur", 20.7, SAMPLE_SOURCE, (today - timedelta(days=9)).isoformat()),
+        ("Cauliflower", "Vegetables", "kg", "Jaipur", 28.5, SAMPLE_SOURCE, (today - timedelta(days=11)).isoformat()),
+        ("Green chilli", "Vegetables", "kg", "Jaipur", 50.0, SAMPLE_SOURCE, (today - timedelta(days=8)).isoformat()),
     ]
     conn.executemany(
         "INSERT INTO price_points (item_name, category, unit, location, price, source, date) VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -222,4 +284,5 @@ def seed_database(conn: sqlite3.Connection, reference_date: date | None = None) 
         (claim_cur.lastrowid, batch_ids["AZ771"], 0, 4860.0),
     )
 
-    conn.commit()
+    conn.execute("DELETE FROM demo_seed")
+    conn.execute("INSERT INTO demo_seed (date) VALUES (?)", (today.isoformat(),))

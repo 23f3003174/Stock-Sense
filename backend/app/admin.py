@@ -2,14 +2,17 @@
 
     python -m app.admin reset-pin 9876543210 4321   # owner forgot their PIN
     python -m app.admin list-shops                   # who has signed up
+    python -m app.admin backup                       # safe copy of all data, even while running
 """
 
 from __future__ import annotations
 
+import sqlite3
 import sys
 
 from app.auth import hash_pin, normalize_phone
-from app.db import db_session, init_db
+from app.clock import today_ist
+from app.db import db_session, get_db_path, init_db
 
 
 def main(argv: list[str]) -> int:
@@ -27,6 +30,19 @@ def main(argv: list[str]) -> int:
             for r in rows:
                 print(f"{r['id']:>4}  {r['type']:<8} {r['name']:<28} {r['owner']:<18} {r['phone']:<14} "
                       f"sales={r['sales']:<5} wastage={r['wastage']:<4} since {r['created_at'][:10]}")
+        return 0
+    if len(argv) >= 1 and argv[0] == "backup":
+        folder = get_db_path().parent / "backups"
+        folder.mkdir(exist_ok=True)
+        target = folder / f"stocksense-{today_ist().isoformat()}.db"
+        with db_session() as conn:
+            copy = sqlite3.connect(target)
+            conn.backup(copy)
+            copy.close()
+        old = sorted(folder.glob("stocksense-*.db"))[:-7]  # keep the last 7
+        for f in old:
+            f.unlink()
+        print(f"Saved {target}")
         return 0
     if len(argv) == 3 and argv[0] == "reset-pin":
         phone, pin = normalize_phone(argv[1]), argv[2]

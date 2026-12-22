@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import difflib
+import math
 import re
 import sqlite3
 from datetime import date
 from typing import Any
 
+from app.clock import today_ist
 from app.services.categories import classify_product
 from app.services.expiry import parse_expiry_date
 
@@ -231,6 +233,19 @@ def parse_voice_transcript(
         total_qty = float(row["total_qty"]) if row else 0.0
         stock_answer = f"{matched_product['name']}: {total_qty:g} {matched_product['unit']} in stock"
 
+    # "5 kilo tamatar 150 rupaye me becha": is Rs 150 for all of it or per kilo? Take the
+    # reading closer to the item's usual price. The owner sees and can correct it.
+    usual = 0.0
+    if matched_product:
+        usual = float(matched_product["mrp"]) if intent == "record_sale" else _last_cost(conn, matched_product["id"])
+    per_unit = re.search(
+        r"\b(rate|price|per|har|bhav|bhaav|hisaab|hisab)\b|(rupaye|rupees|rs)\s*(kilo|kg|patta|patte|strip|piece|pc|packet|litre|dozen)\b",
+        lower,
+    )
+    if price and qty and qty > 1 and usual > 0 and not per_unit:
+        if abs(math.log(price / qty / usual)) < abs(math.log(price / usual)):
+            price = round(price / qty, 2)
+
     low_confidence: list[str] = []
     if match_score < 0.75:
         low_confidence.append("product_name")
@@ -265,6 +280,15 @@ def parse_voice_transcript(
     }
 
 
+def _last_cost(conn: sqlite3.Connection, product_id: int) -> float:
+    """What the shop paid last time (0 if unknown, so the owner fills it in)."""
+    row = conn.execute(
+        "SELECT purchase_price FROM batches WHERE product_id = ? AND purchase_price > 0 ORDER BY received_at DESC, id DESC LIMIT 1",
+        (product_id,),
+    ).fetchone()
+    return float(row[0]) if row else 0.0
+
+
 def parse_bill_text(
     conn: sqlite3.Connection,
     shop_id: int,
@@ -274,7 +298,7 @@ def parse_bill_text(
     lines = [ln.strip() for ln in raw_text.splitlines() if ln.strip()]
     supplier_name = lines[0].title() if lines else "Gupta Pharma Distributors"
     invoice_no = ""
-    invoice_date = date.today().isoformat()
+    invoice_date = today_ist().isoformat()
 
     for ln in lines[:4]:
         inv_m = re.search(r"INV(?:OICE)?\s*[:#-]?\s*([A-Za-z0-9-]+)", ln, re.IGNORECASE)
@@ -321,7 +345,7 @@ def parse_bill_text(
                 "batch_no": batch_no,
                 "expiry_date": exp_iso,
                 "qty": qty,
-                "purchase_price": rate if rate > 0 else (round(float(matched["mrp"]) * 0.8, 2) if matched else 0.0),
+                "purchase_price": rate if rate > 0 else (_last_cost(conn, matched["id"]) if matched else 0.0),
                 "confidence": score,
                 "needs_review": needs_review,
             }

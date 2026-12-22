@@ -4,6 +4,10 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 *.db
+# SQLite side files hold shop data too
+*.db-wal
+*.db-shm
+*.db-journal
 *.sqlite
 *.sqlite3
 .env

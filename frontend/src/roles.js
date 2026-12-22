@@ -48,8 +48,8 @@ export const ROLES = [
     icon: '🥬',
     en: 'Vegetable & fruit vendor',
     hi: 'सब्ज़ी और फल विक्रेता',
-    doEn: 'Record daily spoilage, buy the right amount from the mandi, track mandi prices',
-    doHi: 'रोज़ की खराबी लिखें, मंडी से सही मात्रा खरीदें, मंडी भाव देखें',
+    doEn: 'Record daily spoilage, buy the right amount from the mandi, track what you pay',
+    doHi: 'रोज़ की खराबी लिखें, मंडी से सही मात्रा खरीदें, खरीद भाव देखें',
   },
   {
     id: 'farmer',
@@ -95,7 +95,7 @@ export const BENEFITS = {
     ['🗑️', 'Record spoiled stock in 2 taps every evening', 'हर शाम 2 टैप में खराब माल लिखें'],
     ['📉', 'See how much spoilage costs you each week', 'हर हफ़्ते खराबी से कितना नुकसान हुआ'],
     ['🛒', 'How much to buy from the mandi tomorrow', 'कल मंडी से कितना खरीदें'],
-    ['₹', 'Daily mandi prices and weather tips', 'रोज़ के मंडी भाव और मौसम सुझाव'],
+    ['₹', 'See when your mandi prices rise, and weather tips', 'मंडी में आपका खरीद भाव कब बढ़ा, और मौसम सुझाव'],
   ],
 };
 
@@ -125,7 +125,7 @@ export const SCREEN_LABELS = {
   wastage: ['🗑️', 'Wastage / spoilage', 'खराब माल'],
   expiry: ['⏰', 'Expiry & returns', 'एक्सपायरी और वापसी'],
   forecast: ['🛒', 'Buy suggestions', 'खरीद सुझाव'],
-  prices: ['₹', 'Mandi prices', 'मंडी भाव'],
+  prices: ['₹', 'Prices I pay', 'भाव (मेरी खरीद)'],
   weather: ['🌦️', 'Weather & demand', 'मौसम और माँग'],
   settings: ['⚙️', 'Settings & my data', 'सेटिंग्स और डेटा'],
 };

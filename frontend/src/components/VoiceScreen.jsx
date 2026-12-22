@@ -1,7 +1,9 @@
 import React, { useState } from 'react';
-import { apiPost } from '../api';
+import { apiPost, todayLocal } from '../api';
 import { t } from '../i18n';
 import CategorySelect from './CategorySelect.jsx';
+
+const L = (lang, en, hi) => (lang === 'hi' ? hi : en);
 
 const SAMPLES = {
   medical: [
@@ -29,7 +31,9 @@ export default function VoiceScreen({ lang, shopId, shopType, onBack, onDone, sh
     try {
       const { data } = await apiPost('/api/voice/parse', { shop_id: shopId, transcript: text });
       setParsed(data);
-      setForm({ ...data.extracted });
+      // In a sale, the price that was spoken is the selling price
+      const spoken = data.intent === 'record_sale' ? data.extracted.purchase_price : 0;
+      setForm({ ...data.extracted, sale_price: spoken > 0 ? spoken : '' });
     } catch (e) {
       showToast(e.message);
     } finally {
@@ -75,7 +79,12 @@ export default function VoiceScreen({ lang, shopId, shopType, onBack, onDone, sh
           return;
         }
         const payload = {
-          items: [{ product_id: parsed.matched_product_id, qty: Number(form.qty) || 1 }],
+          items: [{
+            product_id: parsed.matched_product_id,
+            qty: Number(form.qty) || 1,
+            ...(Number(form.sale_price) > 0 ? { unit_price: Number(form.sale_price) } : {}),
+          }],
+          date: todayLocal(), // so a sale saved offline keeps its real day
         };
         const { queued } = await apiPost('/api/sales', { shop_id: shopId, ...payload }, {
           action_type: 'record_sale',
@@ -93,11 +102,12 @@ export default function VoiceScreen({ lang, shopId, shopType, onBack, onDone, sh
           product_name: form.product_name,
           category: form.category || '',
           unit: form.unit || 'strip',
-          supplier_name: form.supplier_name || 'Gupta Pharma Distributors',
+          supplier_name: form.supplier_name || '',
           batch_no: form.batch_no || '',
           expiry_date: form.expiry_date,
           qty: Number(form.qty) || 1,
           purchase_price: Number(form.purchase_price) || 0,
+          mrp: Number(form.sale_price) || 0,
         };
         const { queued } = await apiPost('/api/inventory/batch', { shop_id: shopId, ...payload }, {
           action_type: 'add_batch',
@@ -166,7 +176,13 @@ export default function VoiceScreen({ lang, shopId, shopType, onBack, onDone, sh
         <div>
           <div className="transcript">“{parsed.transcript}”</div>
           <div className="between" style={{ marginBottom: 8 }}>
-            <span className="pill p-blue">Intent: {parsed.intent}</span>
+            <span className="pill p-blue">
+              {{
+                add_stock: L(lang, 'Adding stock', 'स्टॉक जोड़ रहे हैं'),
+                record_sale: L(lang, 'Recording a sale', 'बिक्री लिख रहे हैं'),
+                stock_query: L(lang, 'Checking stock', 'स्टॉक देख रहे हैं'),
+              }[parsed.intent] || parsed.intent}
+            </span>
             {parsed.stock_answer && <span className="pill p-green">{parsed.stock_answer}</span>}
           </div>
 
@@ -187,6 +203,24 @@ export default function VoiceScreen({ lang, shopId, shopType, onBack, onDone, sh
                   <input value={form.unit} onChange={(e) => setForm({ ...form, unit: e.target.value })} />
                 </div>
               </div>
+              <div className="field">
+                <label>
+                  {parsed.intent === 'record_sale'
+                    ? L(lang, `Sold at ₹ per ${form.unit} (blank = usual price)`, `बिक्री भाव ₹ प्रति ${form.unit} (खाली = सामान्य भाव)`)
+                    : L(lang, `You sell it at ₹ per ${form.unit}`, `आप बेचते हैं ₹ प्रति ${form.unit}`)}
+                </label>
+                <input
+                  type="number"
+                  inputMode="decimal"
+                  value={form.sale_price ?? ''}
+                  onChange={(e) => setForm({ ...form, sale_price: e.target.value })}
+                />
+                {parsed.intent === 'record_sale' && Number(form.sale_price) > 0 && Number(form.qty) > 0 && (
+                  <div className="meta">
+                    = <b>₹{(Number(form.sale_price) * Number(form.qty)).toFixed(0)}</b> {L(lang, 'total', 'कुल')}
+                  </div>
+                )}
+              </div>
               {parsed.intent === 'add_stock' && (
                 <>
                   <div className="field">
@@ -198,19 +232,22 @@ export default function VoiceScreen({ lang, shopId, shopType, onBack, onDone, sh
                     />
                   </div>
                   <div className="row">
-                    <div className={`field grow ${lowSet.has('batch_no') ? 'warn' : ''}`}>
+                    {expiryRequired && <div className={`field grow ${lowSet.has('batch_no') ? 'warn' : ''}`}>
                       <label>Batch {lowSet.has('batch_no') ? '⚠️ check' : ''}</label>
                       <input value={form.batch_no} onChange={(e) => setForm({ ...form, batch_no: e.target.value })} />
-                    </div>
-                    <div className={`field grow ${lowSet.has('expiry_date') ? 'warn' : ''}`}>
+                    </div>}
+                    <div className={`field grow ${expiryRequired && lowSet.has('expiry_date') ? 'warn' : ''}`}>
                       <label>Expiry (YYYY-MM-DD / MM/YYYY){expiryRequired ? '' : ' · optional'}</label>
                       <input value={form.expiry_date} onChange={(e) => setForm({ ...form, expiry_date: e.target.value })} />
                     </div>
                   </div>
                   <div className="row">
                     <div className={`field grow ${lowSet.has('purchase_price') ? 'warn' : ''}`}>
-                      <label>Rate (₹)</label>
+                      <label>{L(lang, `You paid ₹ per ${form.unit}`, `आपने दिए ₹ प्रति ${form.unit}`)}</label>
                       <input type="number" value={form.purchase_price} onChange={(e) => setForm({ ...form, purchase_price: e.target.value })} />
+                      {Number(form.purchase_price) > 0 && Number(form.qty) > 0 && (
+                        <div className="meta">= <b>₹{(Number(form.purchase_price) * Number(form.qty)).toFixed(0)}</b> {L(lang, 'total', 'कुल')}</div>
+                      )}
                     </div>
                     <div className="field grow">
                       <label>Supplier</label>

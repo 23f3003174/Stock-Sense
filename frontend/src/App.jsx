@@ -321,7 +321,14 @@ export default function App() {
           )}
 
           {screen === 'health' && (
-            <HealthScreen lang={lang} shopId={shopId} refreshKey={refreshKey} onOpen={setScreen} />
+            <HealthScreen
+              lang={lang}
+              shopId={shopId}
+              refreshKey={refreshKey}
+              onOpen={setScreen}
+              showToast={showToast}
+              onChanged={bumpRefresh}
+            />
           )}
           {screen === 'wastage' && (
             <WastageScreen lang={lang} shopId={shopId} refreshKey={refreshKey} showToast={showToast} onChanged={bumpRefresh} />

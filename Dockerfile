@@ -17,6 +17,7 @@ COPY --from=frontend /app/frontend/dist /app/frontend/dist
 
 # Keep the database on a persistent disk mounted at /data (see render.yaml).
 ENV STOCKSENSE_DB_PATH=/data/stocksense.db
+ENV STOCKSENSE_WAL=1
 ENV PORT=8000
 EXPOSE 8000
 CMD ["sh", "-c", "uv run --no-dev uvicorn app.main:app --host 0.0.0.0 --port ${PORT}"]

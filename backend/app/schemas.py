@@ -21,9 +21,10 @@ class ShopSetupRequest(BaseModel):
     language: Literal["hi", "en", "mr", "ta"] = "hi"
     shop_name: str = Field(..., min_length=1)
     shop_type: Literal["pharmacy", "vet", "kirana", "vendor"] = "pharmacy"
-    lat: float = 26.9124
-    lng: float = 75.7873
-    address: str = "Jaipur"
+    # 0,0 = location not shared, so no weather advice (never another city's weather)
+    lat: float = Field(0, ge=-90, le=90)
+    lng: float = Field(0, ge=-180, le=180)
+    address: str = ""
     consent_shared_model: bool = True
     consent_analytics: bool = True
     default_return_window_days: int = 90
@@ -49,7 +50,7 @@ class ProductBatchCreate(BaseModel):
     category: str = ""
     unit: str = "strip"
     barcode: str = ""
-    mrp: float = Field(0, ge=0)
+    mrp: float = Field(0, ge=0, le=10_000_000)
     shelf_life_days: int = Field(365, ge=1)
     pack_size: int = Field(1, ge=1)
     supplier_name: str = "Gupta Pharma"
@@ -57,14 +58,14 @@ class ProductBatchCreate(BaseModel):
     # Required for medicines. For vegetable vendors and kirana stores it may be left
     # blank: the expiry is then set from the item's usual shelf life.
     expiry_date: str = ""
-    qty: float = Field(..., gt=0)
-    purchase_price: float = Field(0, ge=0)
+    qty: float = Field(..., gt=0, le=1_000_000)
+    purchase_price: float = Field(0, ge=0, le=10_000_000)
 
 
 class SaleLineItem(BaseModel):
     product_id: int
-    qty: float = Field(..., gt=0)
-    unit_price: Optional[float] = Field(None, ge=0)
+    qty: float = Field(..., gt=0, le=1_000_000)
+    unit_price: Optional[float] = Field(None, ge=0, le=10_000_000)
 
 
 class SaleCreateRequest(BaseModel):
@@ -96,9 +97,9 @@ class BillConfirmItem(BaseModel):
     unit: str = "strip"
     batch_no: str = ""
     expiry_date: str = ""
-    qty: float = Field(..., gt=0)
-    purchase_price: float = Field(0, ge=0)
-    mrp: float = Field(0, ge=0)
+    qty: float = Field(..., gt=0, le=1_000_000)
+    purchase_price: float = Field(0, ge=0, le=10_000_000)
+    mrp: float = Field(0, ge=0, le=10_000_000)
 
 
 class BillConfirmRequest(BaseModel):
@@ -144,9 +145,24 @@ class SyncBatchRequest(BaseModel):
 class WastageCreate(BaseModel):
     shop_id: int = 1
     product_id: int
-    qty: float = Field(..., gt=0)
+    qty: float = Field(..., gt=0, le=1_000_000)
     reason: Literal["spoiled", "expired", "damaged", "other"] = "spoiled"
     date: Optional[str] = None
+
+
+class LocationUpdate(BaseModel):
+    lat: float = Field(..., ge=-90, le=90)
+    lng: float = Field(..., ge=-180, le=180)
+
+
+class PriceUpdate(BaseModel):
+    price: float = Field(..., gt=0, le=1_000_000)
+
+
+class PlanActionCreate(BaseModel):
+    kind: str = Field(..., min_length=1, max_length=40)
+    items: list[str] = Field(..., min_length=1, max_length=500)
+    status: Literal["done", "dismissed"]
 
 
 class LoginRequest(BaseModel):
@@ -161,8 +177,9 @@ class RegisterRequest(BaseModel):
     language: Literal["hi", "en", "mr", "ta"] = "hi"
     shop_name: str = Field(..., min_length=1)
     shop_type: Literal["pharmacy", "vet", "kirana", "vendor"] = "pharmacy"
-    lat: float = 26.9124
-    lng: float = 75.7873
+    # 0,0 = location not shared, so no weather advice (never another city's weather)
+    lat: float = Field(0, ge=-90, le=90)
+    lng: float = Field(0, ge=-180, le=180)
     address: str = ""
     consent_shared_model: bool = True
     consent_analytics: bool = True

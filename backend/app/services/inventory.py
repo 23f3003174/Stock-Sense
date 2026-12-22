@@ -4,6 +4,7 @@ import sqlite3
 from datetime import date, timedelta
 from typing import Any
 
+from app.clock import today_ist
 from app.schemas import ProductBatchCreate, SaleCreateRequest, UnmetRequestCreate, WastageCreate
 from app.services.categories import default_shelf_life_days, resolve_category
 from app.services.expiry import classify_batch, parse_expiry_date
@@ -17,7 +18,7 @@ def get_stock_list(
     category: str = "all",
     today: date | None = None,
 ) -> list[dict[str, Any]]:
-    ref = today or date.today()
+    ref = today or today_ist()
     rows = conn.execute(
         """
         SELECT
@@ -99,8 +100,11 @@ def _get_or_create_supplier(conn: sqlite3.Connection, shop_id: int, supplier_nam
     if row:
         return int(row["id"])
     cur = conn.execute(
-        "INSERT INTO suppliers (shop_id, name, return_window_days) VALUES (?, ?, 90)",
-        (shop_id, name_clean),
+        # Medicine distributors usually take expired stock back within about 90 days. Mandi
+        # traders and grocery suppliers usually don't, so never promise that money.
+        """INSERT INTO suppliers (shop_id, name, return_window_days)
+           VALUES (?, ?, CASE WHEN (SELECT type FROM shops WHERE id = ?) IN ('pharmacy', 'vet') THEN 90 ELSE 0 END)""",
+        (shop_id, name_clean, shop_id),
     )
     return int(cur.lastrowid)
 
@@ -115,6 +119,7 @@ def _get_or_create_product(
     mrp: float,
     shelf_life_days: int,
     pack_size: int,
+    price_confirmed: bool,
 ) -> int:
     if barcode.strip():
         by_bc = conn.execute(
@@ -133,9 +138,9 @@ def _get_or_create_product(
 
     cur = conn.execute(
         """INSERT INTO products
-           (shop_id, name, category, unit, barcode, mrp, shelf_life_days, pack_size)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-        (shop_id, name.strip(), category, unit, barcode.strip(), mrp, shelf_life_days, pack_size),
+           (shop_id, name, category, unit, barcode, mrp, shelf_life_days, pack_size, price_confirmed)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (shop_id, name.strip(), category, unit, barcode.strip(), mrp, shelf_life_days, pack_size, int(price_confirmed)),
     )
     return int(cur.lastrowid)
 
@@ -145,7 +150,7 @@ def add_product_batch(
     req: ProductBatchCreate,
     today: date | None = None,
 ) -> dict[str, Any]:
-    ref = today or date.today()
+    ref = today or today_ist()
     category = resolve_category(req.product_name, req.category)
     shelf_life_days = req.shelf_life_days
     if req.expiry_date.strip():
@@ -169,7 +174,20 @@ def add_product_batch(
         req.mrp or round(req.purchase_price * 1.18, 2),
         shelf_life_days,
         req.pack_size,
+        price_confirmed=req.mrp > 0,
     )
+    if req.mrp > 0:
+        # The owner gave a selling price: keep it as the item's current price
+        conn.execute(
+            "UPDATE products SET mrp = ?, price_confirmed = 1, price_set_on = ? WHERE id = ?",
+            (req.mrp, ref.isoformat(), product_id),
+        )
+    elif req.purchase_price > 0:
+        # Still only a guess: let it follow the latest cost
+        conn.execute(
+            "UPDATE products SET mrp = ? WHERE id = ? AND price_confirmed = 0",
+            (round(req.purchase_price * 1.18, 2), product_id),
+        )
 
     cur = conn.execute(
         """INSERT INTO batches
@@ -212,13 +230,33 @@ def add_product_batch(
     }
 
 
+def log_stock_out_if_empty(conn: sqlite3.Connection, shop_id: int, product_id: int, ref: date) -> bool:
+    """Start a stock-out if nothing is left. The model must know these days are "couldn't
+    sell", not "nobody wanted it". Returns True if the product is out of stock."""
+    left = conn.execute(
+        "SELECT COALESCE(SUM(qty), 0) FROM batches WHERE product_id = ? AND qty > 0", (product_id,)
+    ).fetchone()[0]
+    if float(left) > 1e-9:
+        return False
+    is_open = conn.execute(
+        "SELECT 1 FROM stock_outs WHERE shop_id = ? AND product_id = ? AND end_date IS NULL",
+        (shop_id, product_id),
+    ).fetchone()
+    if not is_open:
+        conn.execute(
+            "INSERT INTO stock_outs (shop_id, product_id, start_date) VALUES (?, ?, ?)",
+            (shop_id, product_id, ref.isoformat()),
+        )
+    return True
+
+
 def record_sale(
     conn: sqlite3.Connection,
     req: SaleCreateRequest,
     today: date | None = None,
 ) -> dict[str, Any]:
     """Record a sale using FEFO (First-Expired-First-Out) batch deduction and automatic stock-out logging."""
-    ref = date.fromisoformat(req.date) if req.date else (today or date.today())
+    ref = date.fromisoformat(req.date) if req.date else (today or today_ist())
     sale_cur = conn.execute(
         "INSERT INTO sales (shop_id, date, total) VALUES (?, ?, 0)",
         (req.shop_id, ref.isoformat()),
@@ -230,13 +268,20 @@ def record_sale(
 
     for line in req.items:
         prod = conn.execute(
-            "SELECT id, name, mrp FROM products WHERE id = ? AND shop_id = ?",
+            "SELECT id, name, mrp, price_confirmed FROM products WHERE id = ? AND shop_id = ?",
             (line.product_id, req.shop_id),
         ).fetchone()
         if not prod:
             raise ValueError(f"Product {line.product_id} not found for shop {req.shop_id}")
 
         unit_price = float(line.unit_price) if line.unit_price is not None else float(prod["mrp"])
+        # Learn the real price from the sale, unless it looks like a slip (a total typed as a
+        # unit price would be many times the current guess)
+        guess = float(prod["mrp"])
+        if line.unit_price and not prod["price_confirmed"] and (guess <= 0 or 0.4 * guess <= unit_price <= 4 * guess):
+            conn.execute(
+                "UPDATE products SET mrp = ?, price_confirmed = 1 WHERE id = ?", (unit_price, line.product_id)
+            )
         # FEFO: prefer non-expired batches ordered earliest expiry first, then fallback if needed
         batches = conn.execute(
             """
@@ -250,11 +295,11 @@ def record_sale(
 
         remaining = float(line.qty)
         for b in batches:
-            if remaining <= 0:
+            if remaining <= 1e-6:
                 break
             avail = float(b["qty"])
             take = min(avail, remaining)
-            conn.execute("UPDATE batches SET qty = qty - ? WHERE id = ?", (take, b["id"]))
+            conn.execute("UPDATE batches SET qty = ROUND(qty - ?, 3) WHERE id = ?", (take, b["id"]))
             conn.execute(
                 "INSERT INTO sale_items (sale_id, batch_id, qty, price) VALUES (?, ?, ?, ?)",
                 (sale_id, b["id"], take, unit_price),
@@ -272,24 +317,10 @@ def record_sale(
                 }
             )
 
-        if remaining > 0:
+        if remaining > 1e-6:  # 0.1 + 0.1 + 0.1 kg is not exactly 0.3 to a computer
             raise ValueError(f"Insufficient stock for {prod['name']}: short by {remaining:g}")
 
-        # Check if product now has zero remaining stock -> log StockOut
-        rem_row = conn.execute(
-            "SELECT COALESCE(SUM(qty), 0) AS rem FROM batches WHERE product_id = ? AND qty > 0",
-            (line.product_id,),
-        ).fetchone()
-        if float(rem_row["rem"]) <= 0:
-            open_so = conn.execute(
-                "SELECT id FROM stock_outs WHERE shop_id = ? AND product_id = ? AND end_date IS NULL",
-                (req.shop_id, line.product_id),
-            ).fetchone()
-            if not open_so:
-                conn.execute(
-                    "INSERT INTO stock_outs (shop_id, product_id, start_date) VALUES (?, ?, ?)",
-                    (req.shop_id, line.product_id, ref.isoformat()),
-                )
+        if log_stock_out_if_empty(conn, req.shop_id, line.product_id, ref):
             stock_outs_triggered.append(line.product_id)
 
     conn.execute("UPDATE sales SET total = ? WHERE id = ?", (round(sale_total, 2), sale_id))
@@ -307,7 +338,7 @@ def record_unmet_request(
     req: UnmetRequestCreate,
     today: date | None = None,
 ) -> dict[str, Any]:
-    ref = today or date.today()
+    ref = today or today_ist()
     cur = conn.execute(
         "INSERT INTO unmet_requests (shop_id, item_text, product_id, date) VALUES (?, ?, ?, ?)",
         (req.shop_id, req.item_text.strip(), req.product_id, ref.isoformat()),
@@ -321,7 +352,7 @@ def get_dead_stock(
     inactive_days: int = 60,
     today: date | None = None,
 ) -> list[dict[str, Any]]:
-    ref = today or date.today()
+    ref = today or today_ist()
     cutoff = (ref - timedelta(days=inactive_days)).isoformat()
     rows = conn.execute(
         """
@@ -378,7 +409,7 @@ def record_wastage(
     Takes from the earliest-expiring batches first, since those are what usually spoil.
     The loss is valued at purchase price, so the loss report shows real money lost.
     """
-    ref = date.fromisoformat(req.date) if req.date else (today or date.today())
+    ref = date.fromisoformat(req.date) if req.date else (today or today_ist())
     prod = conn.execute(
         "SELECT id, name, unit FROM products WHERE id = ? AND shop_id = ?",
         (req.product_id, req.shop_id),
@@ -391,23 +422,24 @@ def record_wastage(
         (req.product_id,),
     ).fetchall()
     available = sum(float(b["qty"]) for b in batches)
-    if available < req.qty:
+    if available < req.qty - 1e-6:
         raise ValueError(f"Only {available:g} {prod['unit']} of {prod['name']} in stock")
 
     remaining = float(req.qty)
     total_value = 0.0
     for b in batches:
-        if remaining <= 0:
+        if remaining <= 1e-6:
             break
         take = min(float(b["qty"]), remaining)
         value = round(take * float(b["purchase_price"]), 2)
-        conn.execute("UPDATE batches SET qty = qty - ? WHERE id = ?", (take, b["id"]))
+        conn.execute("UPDATE batches SET qty = ROUND(qty - ?, 3) WHERE id = ?", (take, b["id"]))
         conn.execute(
             "INSERT INTO wastage (shop_id, product_id, batch_id, qty, value, reason, date) VALUES (?, ?, ?, ?, ?, ?, ?)",
             (req.shop_id, req.product_id, b["id"], take, value, req.reason, ref.isoformat()),
         )
         total_value += value
         remaining -= take
+    log_stock_out_if_empty(conn, req.shop_id, req.product_id, ref)
 
     return {
         "product_id": req.product_id,

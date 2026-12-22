@@ -458,13 +458,12 @@ def test_loss_analysis_finds_wastage_stockouts_and_returns(isolated_db: Path):
         pid = conn.execute("SELECT id FROM products WHERE name = 'Paracetamol 650'").fetchone()[0]
         w = record_wastage(conn, WastageCreate(shop_id=1, product_id=pid, qty=4, reason="damaged"), today=today)
         assert w["value"] > 0
-        record_unmet_request(conn, UnmetRequestCreate(shop_id=1, item_text="Crocin"))
+        record_unmet_request(conn, UnmetRequestCreate(shop_id=1, item_text="Crocin"), today=today)
         after = analyze_shop(conn, 1, days=30, today=today)
         types = {i["type"]: i for i in after["issues"]}
         assert types["wastage"]["value"] == round(w["value"])
         assert after["summary"]["money_lost"] == base["summary"]["money_lost"] + round(w["value"])
         assert any(x["name"] == "Crocin" for x in types["stockouts"]["items"])
-        assert after["top_actions"], "owner always gets a first action"
 
 
 def test_wastage_cannot_exceed_stock_and_api_works(isolated_db: Path):

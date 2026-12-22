@@ -1,9 +1,9 @@
 import React, { useEffect, useState } from 'react';
-import { apiGet, apiPost } from '../api';
+import { apiGet, apiPost, todayLocal } from '../api';
 import { t } from '../i18n';
 
 export default function BarcodeSaleScreen({ lang, shopId, onBack, showToast, onStockChanged }) {
-  const [barcode, setBarcode] = useState('8901234500035');
+  const [barcode, setBarcode] = useState('');
   const [lookupResult, setLookupResult] = useState(null);
   const [items, setItems] = useState([]);
   const [unmetText, setUnmetText] = useState('');
@@ -45,7 +45,7 @@ export default function BarcodeSaleScreen({ lang, shopId, onBack, showToast, onS
   async function quickSell(product) {
     setBusy(true);
     try {
-      const payload = { items: [{ product_id: product.product_id || product.id, qty: 1 }] };
+      const payload = { items: [{ product_id: product.product_id || product.id, qty: 1 }], date: todayLocal() };
       const { data, queued } = await apiPost('/api/sales', { shop_id: shopId, ...payload }, {
         action_type: 'record_sale',
         payload,

@@ -4,6 +4,7 @@ import sqlite3
 from datetime import date, timedelta
 from typing import Any
 
+from app.clock import today_ist
 from app.schemas import PricePointCreate
 
 
@@ -13,7 +14,7 @@ def get_market_prices(
     location: str = "Jaipur",
     today: date | None = None,
 ) -> list[dict[str, Any]]:
-    ref = today or date.today()
+    ref = today or today_ist()
     week_start = (ref - timedelta(days=6)).isoformat()
     prev_week_start = (ref - timedelta(days=13)).isoformat()
 
@@ -65,6 +66,42 @@ def get_market_prices(
             }
         )
     return results
+
+
+def get_own_purchase_prices(
+    conn: sqlite3.Connection, shop_id: int, category: str = "all", today: date | None = None
+) -> list[dict[str, Any]]:
+    """What this shop itself paid in the last 7 days, compared with the week before. Real
+    figures from the owner's own entries; there is no official price feed connected yet."""
+    ref = today or today_ist()
+    week, before = (ref - timedelta(days=6)).isoformat(), (ref - timedelta(days=13)).isoformat()
+    rows = conn.execute(
+        """
+        SELECT p.name, p.category, p.unit, b.purchase_price AS price, b.received_at AS day
+        FROM batches b JOIN products p ON p.id = b.product_id
+        WHERE p.shop_id = ? AND b.purchase_price > 0 AND b.received_at >= ? AND b.received_at <= ?
+          AND (? = 'all' OR LOWER(p.category) = ?)
+        ORDER BY p.category, p.name
+        """,
+        (shop_id, before, ref.isoformat(), category.strip().lower(), category.strip().lower()),
+    ).fetchall()
+    grouped: dict[tuple[str, str, str], dict[str, list[float]]] = {}
+    for r in rows:
+        g = grouped.setdefault((r["name"], r["category"], r["unit"]), {"now": [], "before": []})
+        g["now" if r["day"] >= week else "before"].append(float(r["price"]))
+    out = []
+    for (name, cat, unit), g in grouped.items():
+        if not g["now"]:
+            continue
+        avg = sum(g["now"]) / len(g["now"])
+        prev = sum(g["before"]) / len(g["before"]) if g["before"] else None
+        out.append({
+            "item_name": name, "category": cat, "unit": unit,
+            "low": min(g["now"]), "avg": round(avg, 1), "high": max(g["now"]),
+            "trend_pct": round((avg - prev) / prev * 100, 1) if prev else None,
+            "sources": ["Your purchases"],
+        })
+    return out
 
 
 def add_price_point(conn: sqlite3.Connection, req: PricePointCreate) -> dict[str, Any]:

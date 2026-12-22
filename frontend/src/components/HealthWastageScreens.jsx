@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { apiGet, apiPost } from '../api';
+import { apiGet, apiPost, todayLocal } from '../api';
+import PlanSection from './PlanSection.jsx';
 
 const L = (lang, en, hi) => (lang === 'hi' ? hi : en);
 const rs = (v) => `₹${Math.round(Number(v) || 0).toLocaleString('en-IN')}`;
@@ -12,9 +13,8 @@ const KIND = {
   locked: { pill: 'p-blue', en: 'Cash stuck', hi: 'फँसा पैसा' },
 };
 
-// Business Health: the loss-analysis model's report. Where is the shop losing money,
-// how much, and what to do first.
-export function HealthScreen({ lang, shopId, refreshKey, onOpen }) {
+// Business Health: first the plan (what to do next), then the full loss report behind it.
+export function HealthScreen({ lang, shopId, refreshKey, onOpen, showToast, onChanged }) {
   const [days, setDays] = useState(30);
   const [data, setData] = useState(null);
   const [open, setOpen] = useState(null);
@@ -44,6 +44,16 @@ export function HealthScreen({ lang, shopId, refreshKey, onOpen }) {
       <h2>{L(lang, 'Business Health', 'बिज़नेस हेल्थ')}</h2>
       <div className="sub">{L(lang, 'Where your shop is losing money, and how to fix it', 'आपकी दुकान में कहाँ नुकसान हो रहा है और कैसे ठीक करें')}</div>
 
+      <PlanSection
+        lang={lang}
+        shopId={shopId}
+        refreshKey={refreshKey}
+        onOpen={onOpen}
+        showToast={showToast}
+        onChanged={onChanged}
+      />
+
+      <div className="sec">{L(lang, 'Full report', 'पूरी रिपोर्ट')}</div>
       <div className="chips">
         {[7, 30, 90].map((d) => (
           <button key={d} className={`chip ${days === d ? 'on' : ''}`} onClick={() => setDays(d)}>
@@ -57,6 +67,15 @@ export function HealthScreen({ lang, shopId, refreshKey, onOpen }) {
 
       {data && (
         <>
+          {s.guessed_price_pct >= 10 && (
+            <div className="alert a-orange">
+              {L(
+                lang,
+                `Profit is only a guess: ${s.guessed_price_pct}% of sales use an assumed selling price (cost + 18%).`,
+                `मुनाफ़ा सिर्फ़ अनुमान है: ${s.guessed_price_pct}% बिक्री में भाव माना हुआ है (लागत + 18%)।`,
+              )}
+            </div>
+          )}
           {data.data_note && <div className="alert a-orange">{lang === 'hi' ? data.data_note_hi : data.data_note}</div>}
 
           <div className="stats">
@@ -93,18 +112,6 @@ export function HealthScreen({ lang, shopId, refreshKey, onOpen }) {
                 <div className="l">{L(lang, 'Cash stuck in slow stock', 'धीमे माल में फँसा पैसा')}</div>
               </div>
             </div>
-          )}
-
-          {data.top_actions.length > 0 && (
-            <>
-              <div className="sec">{L(lang, 'Do these first', 'पहले ये करें')}</div>
-              {data.top_actions.map((a, i) => (
-                <div key={i} className="alert a-green">
-                  <b>{i + 1}. {lang === 'hi' ? a.action_hi : a.action}</b>
-                  {lang === 'hi' ? a.issue_hi : a.issue} · {rs(a.value)}
-                </div>
-              ))}
-            </>
           )}
 
           <div className="sec">{L(lang, 'Problems found', 'मिली समस्याएँ')}</div>
@@ -203,7 +210,7 @@ export function WastageScreen({ lang, shopId, refreshKey, showToast, onChanged }
     if (!selected || !(q > 0)) return showToast(L(lang, 'Pick an item and quantity', 'सामान और मात्रा चुनें'));
     setBusy(true);
     try {
-      const payload = { product_id: selected.id, qty: q, reason };
+      const payload = { product_id: selected.id, qty: q, reason, date: todayLocal() };
       const { data, queued } = await apiPost('/api/wastage', { shop_id: shopId, ...payload }, { action_type: 'wastage', payload });
       showToast(
         queued

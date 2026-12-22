@@ -22,10 +22,8 @@ def get_connection(db_path: Path | None = None) -> sqlite3.Connection:
     conn = sqlite3.connect(str(path), check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
-    # Several phones can write at once: wait for a lock instead of failing, and use WAL so
-    # reads don't block writes.
-    conn.execute("PRAGMA busy_timeout = 5000")
-    conn.execute("PRAGMA journal_mode = WAL")
+    # Several phones can write at once: wait for a lock instead of failing
+    conn.execute("PRAGMA busy_timeout = 10000")
     return conn
 
 
@@ -250,6 +248,35 @@ CREATE TABLE IF NOT EXISTS wastage (
     date TEXT NOT NULL DEFAULT (date('now'))
 );
 
+-- Saved model results, so opening a screen doesn't recompute everything. `key` changes
+-- whenever the shop's records change, which makes an old result unusable.
+CREATE TABLE IF NOT EXISTS model_cache (
+    shop_id INTEGER NOT NULL REFERENCES shops(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    key TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    PRIMARY KEY (shop_id, kind)
+);
+
+-- The day the demo shop's sample data was made.
+CREATE TABLE IF NOT EXISTS demo_seed (date TEXT NOT NULL);
+
+-- When weather was last fetched for a place (success or not), to avoid asking too often.
+CREATE TABLE IF NOT EXISTS weather_fetches (
+    location_key TEXT PRIMARY KEY,
+    attempted_at TEXT NOT NULL
+);
+
+-- What the owner did with each step of the profit plan.
+CREATE TABLE IF NOT EXISTS plan_actions (
+    shop_id INTEGER NOT NULL REFERENCES shops(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    item TEXT NOT NULL,              -- the exact item, so a new problem is never hidden
+    status TEXT NOT NULL CHECK(status IN ('done', 'dismissed')),
+    acted_on TEXT NOT NULL,
+    PRIMARY KEY (shop_id, kind, item)
+);
+
 -- Login sessions: one random token per signed-in device.
 CREATE TABLE IF NOT EXISTS sessions (
     token TEXT PRIMARY KEY,
@@ -257,6 +284,9 @@ CREATE TABLE IF NOT EXISTS sessions (
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+CREATE INDEX IF NOT EXISTS idx_sale_items_batch ON sale_items(batch_id);
+CREATE INDEX IF NOT EXISTS idx_sale_items_sale ON sale_items(sale_id);
+CREATE INDEX IF NOT EXISTS idx_purchase_items_batch ON purchase_items(batch_id);
 CREATE INDEX IF NOT EXISTS idx_wastage_shop_date ON wastage(shop_id, date);
 CREATE INDEX IF NOT EXISTS idx_products_shop ON products(shop_id);
 CREATE INDEX IF NOT EXISTS idx_products_barcode ON products(barcode);
@@ -267,14 +297,45 @@ CREATE INDEX IF NOT EXISTS idx_weather_loc_date ON weather_daily(location_key, d
 """
 
 
-def _ensure_column(conn: sqlite3.Connection, table: str, column: str, ddl: str) -> None:
+def _ensure_column(conn: sqlite3.Connection, table: str, column: str, ddl: str) -> bool:
+    """Add a column if it is missing. Returns True if it was added."""
     cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
     if column not in cols:
         conn.execute(f"ALTER TABLE {table} ADD COLUMN {ddl}")
+        return True
+    return False
 
 
 def init_db(conn: sqlite3.Connection) -> None:
+    # WAL is faster, but SQLite doesn't support it on network file systems, which hosts like
+    # PythonAnywhere use: it can corrupt the database there. Only turn it on (STOCKSENSE_WAL=1)
+    # where the database is on a real local disk.
+    mode = "WAL" if os.environ.get("STOCKSENSE_WAL") == "1" else "DELETE"
+    conn.execute(f"PRAGMA journal_mode = {mode}")
+    layout = {r[1] for r in conn.execute("PRAGMA table_info(plan_actions)")}
+    if layout and "kind" not in layout:
+        conn.execute("DROP TABLE plan_actions")  # an unreleased development layout
     conn.executescript(SCHEMA_SQL)
     # Columns added after the first release (CREATE TABLE IF NOT EXISTS won't add them).
     _ensure_column(conn, "users", "pin_hash", "pin_hash TEXT NOT NULL DEFAULT ''")
+    _ensure_column(conn, "buy_suggestions", "acted_on", "acted_on TEXT")
+    _ensure_column(conn, "products", "price_set_on", "price_set_on TEXT")
+    # Leftovers of decimal arithmetic (0.0000000000000001 kg) made sold-out items look in stock
+    conn.execute("UPDATE batches SET qty = ROUND(qty, 3) WHERE qty <> ROUND(qty, 3)")
+    if _ensure_column(conn, "products", "price_confirmed", "price_confirmed INTEGER NOT NULL DEFAULT 1"):
+        # First upgrade from the original release: correct values it filled in by itself.
+        # Shops that never shared a location were placed in central Jaipur.
+        conn.execute("UPDATE shops SET lat = 0, lng = 0 WHERE ABS(lat - 26.9124) < 1e-6 AND ABS(lng - 75.7873) < 1e-6")
+        # Every supplier got a 90-day return window, even mandi traders and grocers.
+        conn.execute(
+            """UPDATE suppliers SET return_window_days = 0 WHERE return_window_days = 90
+               AND shop_id IN (SELECT id FROM shops WHERE type IN ('vendor', 'kirana'))"""
+        )
+        # Until now the app filled in "cost + 18%" when no selling price was given. Mark
+        # those as guesses so profit figures aren't presented as facts.
+        conn.execute(
+            """UPDATE products SET price_confirmed = 0 WHERE EXISTS (
+                   SELECT 1 FROM batches b WHERE b.product_id = products.id
+                   AND ABS(products.mrp - ROUND(b.purchase_price * 1.18, 2)) < 0.011)"""
+        )
     conn.commit()

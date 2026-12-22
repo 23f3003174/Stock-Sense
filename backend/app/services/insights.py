@@ -25,7 +25,9 @@ from collections import defaultdict
 from datetime import date, timedelta
 from typing import Any
 
+from app.clock import today_ist
 from app.services.expiry import get_expiry_summary, parse_expiry_date
+from app.services.forecasting import Shop, open_shop, unsold_before_expiry
 from app.services.inventory import get_dead_stock
 
 MIN_SALE_DAYS_FOR_FULL_ANALYSIS = 14
@@ -40,17 +42,22 @@ def analyze_shop(
     shop_id: int,
     days: int = 30,
     today: date | None = None,
+    shop: Shop | None = None,
 ) -> dict[str, Any]:
-    ref = today or date.today()
+    ref = today or today_ist()
     start = ref - timedelta(days=days)
     start_s, ref_s = start.isoformat(), ref.isoformat()
 
     products = {
         r["id"]: dict(r)
         for r in conn.execute(
-            "SELECT id, name, category, unit, mrp FROM products WHERE shop_id = ?", (shop_id,)
+            "SELECT id, name, category, unit, mrp, price_confirmed FROM products WHERE shop_id = ?", (shop_id,)
         ).fetchall()
     }
+
+    # The same demand model as the buy suggestions and the plan, so all screens agree
+    shop = shop or open_shop(conn, shop_id, ref)
+    data, model = shop.data, shop.model
 
     # ---- Sales, cost of goods and margin per product -------------------------------
     sales_rows = conn.execute(
@@ -77,17 +84,6 @@ def analyze_shop(
         (shop_id, start_s, ref_s),
     ).fetchone()[0]
 
-    # Stock-out days per product inside the period
-    stockout_days: dict[int, int] = defaultdict(int)
-    for so in conn.execute(
-        "SELECT product_id, start_date, COALESCE(end_date, ?) AS end_d FROM stock_outs "
-        "WHERE shop_id = ? AND COALESCE(end_date, ?) >= ?",
-        (ref_s, shop_id, ref_s, start_s),
-    ).fetchall():
-        s_d = max(date.fromisoformat(so["start_date"]), start)
-        e_d = min(date.fromisoformat(so["end_d"]), ref)
-        stockout_days[so["product_id"]] += max(0, (e_d - s_d).days)
-
     # When each product was first seen (first stock received or first sale). A product
     # added 3 days ago must be judged on 3 days, not on the whole period.
     first_seen: dict[int, date] = {}
@@ -112,11 +108,8 @@ def analyze_shop(
         return max((ref - fs).days + 1, 1) if fs else 1
 
     def daily_demand(pid: int) -> float:
-        """Average units sold per day while the item was actually in stock."""
-        qty = float(sold.get(pid, {}).get("qty") or 0)
-        active_days = min(days, age_days(pid))
-        in_stock_days = max(active_days - stockout_days.get(pid, 0), 1)
-        return qty / in_stock_days
+        fc = model.forecasts.get(pid)
+        return fc.mean(28) / 28 if fc else 0.0
 
     def unit_price_and_cost(pid: int) -> tuple[float, float]:
         s = sold.get(pid)
@@ -224,33 +217,14 @@ def analyze_shop(
     by_product: dict[int, list] = defaultdict(list)
     for b in batch_rows:
         by_product[b["product_id"]].append(b)
-    for pid, batches in by_product.items():
-        demand = daily_demand(pid)
-        cumulative = 0.0
-        risk_qty = 0.0
-        risk_value = 0.0
-        first_exp = None
-        for b in batches:
-            exp = parse_expiry_date(b["expiry_date"])
-            days_left = (exp - ref).days
-            cumulative += float(b["qty"])
-            if days_left < 0 or days_left > 120:
-                continue  # already expired (handled above) or far away
-            # FEFO: everything up to and including this batch must sell before it expires
-            sellable = demand * days_left
-            unsold = max(0.0, min(float(b["qty"]), cumulative - sellable))
-            if unsold > 0:
-                risk_qty += unsold
-                risk_value += unsold * float(b["purchase_price"])
-                first_exp = first_exp or exp
-        if risk_value >= 1:
-            at_risk_total += risk_value
-            at_risk_items.append({
-                "product_id": pid,
-                "name": products[pid]["name"],
-                "detail": f"~{risk_qty:.0f} {products[pid]['unit']} won't sell before {first_exp.isoformat()} at {demand:.1f}/day",
-                "value": _rupees(risk_value),
-            })
+    for r in unsold_before_expiry(data, model) if data.recording_days >= 5 else []:
+        at_risk_total += r["value"]
+        at_risk_items.append({
+            "product_id": r["product_id"],
+            "name": r["name"],
+            "detail": f"~{r['units']:g} {r['unit']} won't sell before {r['expiry'].isoformat()} at {r['per_day']:.1f}/day",
+            "value": _rupees(r["value"]),
+        })
     at_risk_pids = {x["product_id"] for x in at_risk_items}
     if at_risk_total > 0:
         at_risk_items.sort(key=lambda x: -x["value"])
@@ -272,21 +246,20 @@ def analyze_shop(
     # ---- 4. Lost sales from running out of stock -----------------------------------
     stockout_items = []
     stockout_total = 0.0
-    for pid, so_days in stockout_days.items():
-        if pid not in products or so_days <= 0:
+    for pid, fc in model.forecasts.items():
+        lost = fc.lost_recent[-days:]
+        missed_units = sum(lost)
+        if missed_units < 0.5 or pid not in products:
             continue
-        demand = daily_demand(pid)
         price, cost = unit_price_and_cost(pid)
-        missed_units = demand * so_days
         missed_profit = missed_units * max(price - cost, 0)
-        if missed_units >= 0.5:
-            stockout_total += missed_profit
-            stockout_items.append({
-                "product_id": pid,
-                "name": products[pid]["name"],
-                "detail": f"Out of stock {so_days} days · ~{missed_units:.0f} {products[pid]['unit']} not sold",
-                "value": _rupees(missed_profit),
-            })
+        stockout_total += missed_profit
+        stockout_items.append({
+            "product_id": pid,
+            "name": products[pid]["name"],
+            "detail": f"Ran out on {sum(1 for x in lost if x > 0)} days · ~{missed_units:.0f} {products[pid]['unit']} not sold",
+            "value": _rupees(missed_profit),
+        })
     unmet = conn.execute(
         """
         SELECT LOWER(TRIM(item_text)) AS item, COUNT(*) AS n
@@ -456,14 +429,6 @@ def analyze_shop(
     for i in issues:
         totals[i["kind"]] += i["value"]
 
-    top_actions = []
-    for i in issues[:3]:
-        if i["actions"]:
-            top_actions.append({
-                "issue": i["title"], "issue_hi": i["title_hi"],
-                "action": i["actions"][0], "action_hi": i["actions_hi"][0], "value": i["value"],
-            })
-
     data_note = None
     if sale_days < MIN_SALE_DAYS_FOR_FULL_ANALYSIS:
         data_note = (
@@ -480,6 +445,11 @@ def analyze_shop(
             "revenue": _rupees(revenue),
             "cost_of_goods": _rupees(cogs),
             "gross_profit": _rupees(gross_profit),
+            # Share of sales whose selling price is still the app's guess (cost + 18%)
+            "guessed_price_pct": round(
+                sum(float(r["revenue"] or 0) for r in sales_rows if r["product_id"] in products
+                    and not products[r["product_id"]]["price_confirmed"]) / revenue * 100
+            ) if revenue > 0 else 0,
             "gross_margin_pct": round(gross_profit / revenue * 100, 1) if revenue > 0 else None,
             "money_lost": _rupees(money_lost),
             "profit_after_losses": _rupees(gross_profit - money_lost),
@@ -490,7 +460,6 @@ def analyze_shop(
             "sale_days": sale_days,
         },
         "issues": issues,
-        "top_actions": top_actions,
         "data_note": data_note,
         "data_note_hi": to_hindi(data_note) if data_note else None,
         "method": "Calculated from your own sales, purchases, stock, wastage and stock-out records. Values at purchase price.",

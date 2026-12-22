@@ -6,6 +6,8 @@ import sqlite3
 from datetime import date, datetime, timedelta
 from typing import Any
 
+from app.clock import today_ist
+
 MONTH_MAP = {
     "jan": 1, "january": 1,
     "feb": 2, "february": 2,
@@ -78,7 +80,7 @@ def classify_batch(
     today: date | None = None,
 ) -> dict[str, Any]:
     """Classify a batch per F3 Expiry and Return Assistant rules."""
-    ref = today or date.today()
+    ref = today or today_ist()
     days_to_expiry = (expiry - ref).days
     return_deadline = expiry + timedelta(days=return_window_days)
     days_to_deadline = (return_deadline - ref).days
@@ -119,7 +121,7 @@ def get_expiry_summary(
     shop_id: int,
     today: date | None = None,
 ) -> dict[str, Any]:
-    ref = today or date.today()
+    ref = today or today_ist()
     rows = conn.execute(
         """
         SELECT

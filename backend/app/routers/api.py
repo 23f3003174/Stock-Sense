@@ -3,20 +3,24 @@ from __future__ import annotations
 import json
 import sqlite3
 from datetime import date
-from typing import Any
+from typing import Any, Optional
 
 import time
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
+from app.clock import today_ist
 from app.auth import Auth, create_session, get_auth, hash_pin, normalize_phone, require_shop, verify_pin
 from app.db import db_session
 from app.schemas import (
     BillConfirmRequest,
     BillParseRequest,
     BuySuggestionAction,
+    LocationUpdate,
     LoginRequest,
+    PlanActionCreate,
     PricePointCreate,
+    PriceUpdate,
     ProductBatchCreate,
     RegisterRequest,
     ReturnClaimCreate,
@@ -29,9 +33,11 @@ from app.schemas import (
     VoiceParseRequest,
     WastageCreate,
 )
+from app.seed import DEMO_PHONE, is_demo_shop, refresh_demo_if_stale
+from app.services.advisor import build_plan, record_plan_action
 from app.services.categories import CATEGORIES_BY_SHOP_TYPE, GENERAL
 from app.services.expiry import create_return_claim, get_expiry_summary, parse_expiry_date
-from app.services.forecasting import generate_buy_suggestions
+from app.services.forecasting import generate_buy_suggestions, open_shop
 from app.services.insights import analyze_shop
 from app.services.inventory import (
     add_product_batch,
@@ -41,9 +47,9 @@ from app.services.inventory import (
     record_unmet_request,
     record_wastage,
 )
-from app.services.prices import add_price_point, get_market_prices
+from app.services.prices import add_price_point, get_market_prices, get_own_purchase_prices
 from app.services.voice_ocr import parse_bill_text, parse_voice_transcript
-from app.services.weather import get_weather_and_tips, refresh_weather_from_open_meteo
+from app.services.weather import ensure_recent_weather, get_weather_and_tips, refresh_weather_from_open_meteo
 
 router = APIRouter(prefix="/api")
 
@@ -81,7 +87,7 @@ def _check_lock(phone: str) -> None:
 
 
 def _consent_json(shared: bool, analytics: bool) -> str:
-    return json.dumps({"shared_model": shared, "analytics": analytics, "accepted_at": date.today().isoformat()})
+    return json.dumps({"shared_model": shared, "analytics": analytics, "accepted_at": today_ist().isoformat()})
 
 
 @router.post("/auth/register")
@@ -117,7 +123,7 @@ def register(req: RegisterRequest) -> dict[str, Any]:
             conn.execute(
                 "INSERT INTO suppliers (shop_id, name, return_window_days) VALUES (?, ?, ?)",
                 (shop_id, "Mandi" if req.shop_type == "vendor" else "Primary Distributor",
-                 0 if req.shop_type == "vendor" else req.default_return_window_days),
+                 req.default_return_window_days if req.shop_type in ("pharmacy", "vet") else 0),
             )
         token = create_session(conn, user_id)
         return {"token": token, "user_id": user_id, "shop_id": shop_id, "shop": _get_shop_context(conn, shop_id)}
@@ -133,6 +139,8 @@ def login(req: LoginRequest) -> dict[str, Any]:
             _FAILED_LOGINS.setdefault(phone, []).append(time.time())
             raise HTTPException(status_code=401, detail="Wrong phone number or PIN")
         _FAILED_LOGINS.pop(phone, None)
+        if phone == DEMO_PHONE:
+            refresh_demo_if_stale(conn)
         token = create_session(conn, int(user["id"]))
         shop = conn.execute("SELECT id FROM shops WHERE owner_id = ? ORDER BY id LIMIT 1", (user["id"],)).fetchone()
         return {"token": token, "user_id": int(user["id"]), "shop_id": shop["id"] if shop else None}
@@ -187,6 +195,16 @@ def get_shop(shop_id: int, auth: Auth = Depends(get_auth)) -> dict[str, Any]:
         return _get_shop_context(conn, shop_id)
 
 
+@router.post("/shop/{shop_id}/location")
+def set_shop_location(shop_id: int, req: LocationUpdate, auth: Auth = Depends(get_auth)) -> dict[str, Any]:
+    """Where the shop is, used only for its weather forecast."""
+    require_shop(auth, shop_id)
+    with db_session() as conn:
+        # About 1 km precision is plenty for weather
+        conn.execute("UPDATE shops SET lat = ?, lng = ? WHERE id = ?", (round(req.lat, 2), round(req.lng, 2), shop_id))
+    return {"saved": True}
+
+
 @router.get("/shop/{shop_id}/export")
 def export_shop_data(shop_id: int, auth: Auth = Depends(get_auth)) -> dict[str, Any]:
     """DPDP Act 2023 compliance: full JSON data export for the shop owner."""
@@ -205,7 +223,7 @@ def export_shop_data(shop_id: int, auth: Auth = Depends(get_auth)) -> dict[str, 
         suppliers = [dict(r) for r in conn.execute("SELECT * FROM suppliers WHERE shop_id = ?", (shop_id,)).fetchall()]
         wastage = [dict(r) for r in conn.execute("SELECT * FROM wastage WHERE shop_id = ?", (shop_id,)).fetchall()]
         return {
-            "exported_at": date.today().isoformat(),
+            "exported_at": today_ist().isoformat(),
             "shop": shop,
             "suppliers": suppliers,
             "products": products,
@@ -230,6 +248,12 @@ def delete_shop_data(shop_id: int, auth: Auth = Depends(get_auth)) -> dict[str, 
         return {"deleted": True, "shop_id": shop_id}
 
 
+def _prices_for(conn: sqlite3.Connection, shop_id: int, category: str) -> dict[str, Any]:
+    if is_demo_shop(conn, shop_id):
+        return {"sample": True, "items": get_market_prices(conn, category=category)}
+    return {"sample": False, "items": get_own_purchase_prices(conn, shop_id, category)}
+
+
 # --- F11: Home Daily Summary ---
 
 @router.get("/dashboard/{shop_id}")
@@ -237,11 +261,16 @@ def get_dashboard(shop_id: int, auth: Auth = Depends(get_auth)) -> dict[str, Any
     require_shop(auth, shop_id)
     with db_session() as conn:
         shop = _get_shop_context(conn, shop_id)
+        ensure_recent_weather(conn, shop_id)
+        model = open_shop(conn, shop_id)
+        # The slow part comes before anything is written, so other shops can keep saving
+        plan = build_plan(conn, shop_id, shop=model)
         expiry = get_expiry_summary(conn, shop_id)
         weather = get_weather_and_tips(conn, shop_id)
-        forecast = generate_buy_suggestions(conn, shop_id)
-        prices = get_market_prices(conn, category="Vegetables")
-        health = analyze_shop(conn, shop_id, days=30)
+        prices = _prices_for(conn, shop_id, "all")["items"]
+        health = analyze_shop(conn, shop_id, days=30, shop=model)
+        forecast = generate_buy_suggestions(conn, shop_id, shop=model)
+        next_step = plan["steps"][0] if plan["steps"] else None
 
         total_units_row = conn.execute(
             """
@@ -253,12 +282,12 @@ def get_dashboard(shop_id: int, auth: Auth = Depends(get_auth)) -> dict[str, Any
             (shop_id,),
         ).fetchone()
 
-        buy_count = sum(1 for s in forecast["suggestions"] if s["suggested_qty"] > 0)
+        buy_count = sum(1 for s in forecast["suggestions"] if s["suggested_qty"] > 0 and s["status"] == "pending")
         min_return_days = min((x["days_to_deadline"] for x in expiry["return_items"]), default=None)
 
         return {
             "shop": shop,
-            "today": date.today().isoformat(),
+            "today": today_ist().isoformat(),
             "actions": {
                 "return_count": len(expiry["return_items"]),
                 "return_value": expiry["returnable_value"],
@@ -277,8 +306,9 @@ def get_dashboard(shop_id: int, auth: Auth = Depends(get_auth)) -> dict[str, Any
                 "profit_missed": health["summary"]["profit_missed"],
                 "money_at_risk": health["summary"]["money_at_risk"],
                 "top_issue": health["issues"][0]["title"] if health["issues"] else None,
-                "top_action": health["top_actions"][0]["action"] if health["top_actions"] else None,
-                "top_action_hi": health["top_actions"][0]["action_hi"] if health["top_actions"] else None,
+                "top_action": next_step["title"] if next_step else None,
+                "top_action_hi": next_step["title_hi"] if next_step else None,
+                "steps_count": len(plan["steps"]),
             },
             "top_prices": prices[:3],
             "daily_summary_hindi": (
@@ -493,10 +523,24 @@ async def weather_tips(shop_id: int, live: bool = Query(False), auth: Auth = Dep
     with db_session() as conn:
         shop = _get_shop_context(conn, shop_id)
         sync_info = {"source": "offline-cache", "days_updated": 0}
-        if live:
+        located = float(shop["lat"]) != 0 or float(shop["lng"]) != 0
+        if live and located and not is_demo_shop(conn, shop_id):
             sync_info = await refresh_weather_from_open_meteo(conn, float(shop["lat"]), float(shop["lng"]))
+        else:
+            ensure_recent_weather(conn, shop_id)
         tips = get_weather_and_tips(conn, shop_id)
+        tips["location_known"] = located
         tips["sync"] = sync_info
+        # Quantities come from the demand model, so this screen and Buy suggestions agree
+        tips["suggested_items"] = [
+            {
+                "product_id": s["product_id"], "product_name": s["product_name"], "unit": s["unit"],
+                "have_qty": s["have_qty"], "add_qty": s["suggested_qty"],
+                "suggested_total": round(s["have_qty"] + s["suggested_qty"], 2),
+            }
+            for s in generate_buy_suggestions(conn, shop_id)["suggestions"]
+            if s["category"] in tips["categories"] and s["suggested_qty"] > 0
+        ]
         return tips
 
 
@@ -520,11 +564,11 @@ def list_wastage(shop_id: int, days: int = Query(30, ge=1, le=365), auth: Auth =
             """
             SELECT w.date, p.name AS product_name, p.unit, SUM(w.qty) AS qty, SUM(w.value) AS value, w.reason
             FROM wastage w JOIN products p ON p.id = w.product_id
-            WHERE w.shop_id = ? AND w.date >= date('now', ?)
+            WHERE w.shop_id = ? AND w.date >= date(?, ?)
             GROUP BY w.date, w.product_id, w.reason
             ORDER BY w.date DESC, value DESC
             """,
-            (shop_id, f"-{days} days"),
+            (shop_id, today_ist().isoformat(), f"-{days} days"),
         ).fetchall()
         items = [dict(r) for r in rows]
         return {"days": days, "total_value": round(sum(i["value"] for i in items), 2), "items": items}
@@ -538,12 +582,49 @@ def business_health(shop_id: int, days: int = Query(30, ge=7, le=365), auth: Aut
         return analyze_shop(conn, shop_id, days=days)
 
 
+@router.get("/plan/{shop_id}")
+def profit_plan(shop_id: int, auth: Auth = Depends(get_auth)) -> dict[str, Any]:
+    """The owner's next steps, most valuable first, and whether losses are going down."""
+    require_shop(auth, shop_id)
+    with db_session() as conn:
+        ensure_recent_weather(conn, shop_id)
+        return build_plan(conn, shop_id)
+
+
+@router.post("/plan/{shop_id}/action")
+def act_on_plan(shop_id: int, req: PlanActionCreate, auth: Auth = Depends(get_auth)) -> dict[str, Any]:
+    require_shop(auth, shop_id)
+    with db_session() as conn:
+        record_plan_action(conn, shop_id, req.kind, req.items, req.status)
+    return {"kind": req.kind, "status": req.status}
+
+
+@router.post("/products/{product_id}/price")
+def set_selling_price(product_id: int, req: PriceUpdate, auth: Auth = Depends(get_auth)) -> dict[str, Any]:
+    """The owner's real selling price, replacing the app's cost + 18% guess."""
+    my_shop = require_shop(auth)
+    with db_session() as conn:
+        cur = conn.execute(
+            "UPDATE products SET mrp = ?, price_confirmed = 1, price_set_on = ? WHERE id = ? AND shop_id = ?",
+            (req.price, today_ist().isoformat(), product_id, my_shop),
+        )
+        if cur.rowcount == 0:
+            raise HTTPException(status_code=404, detail="Item not found")
+    return {"product_id": product_id, "price": req.price}
+
+
 # --- F9: Demand Forecasting & Buy Suggestions ---
 
 @router.get("/forecast/{shop_id}")
-def forecast_suggestions(shop_id: int, horizon_days: int = Query(7, ge=1, le=30), auth: Auth = Depends(get_auth)) -> dict[str, Any]:
+def forecast_suggestions(
+    shop_id: int,
+    # Leave out to use how often this shop really buys (daily for a vendor, weekly for a pharmacy)
+    horizon_days: Optional[int] = Query(None, ge=1, le=30),
+    auth: Auth = Depends(get_auth),
+) -> dict[str, Any]:
     require_shop(auth, shop_id)
     with db_session() as conn:
+        ensure_recent_weather(conn, shop_id)
         return generate_buy_suggestions(conn, shop_id, horizon_days=horizon_days)
 
 
@@ -558,8 +639,8 @@ def act_on_suggestion(suggestion_id: int, req: BuySuggestionAction, auth: Auth =
             raise HTTPException(status_code=404, detail="Suggestion not found")
         new_qty = req.edited_qty if (req.status == "edited" and req.edited_qty is not None) else row["qty"]
         conn.execute(
-            "UPDATE buy_suggestions SET status = ?, qty = ? WHERE id = ?",
-            (req.status, new_qty, suggestion_id),
+            "UPDATE buy_suggestions SET status = ?, qty = ?, acted_on = ? WHERE id = ?",
+            (req.status, new_qty, today_ist().isoformat(), suggestion_id),
         )
         return {"suggestion_id": suggestion_id, "status": req.status, "qty": new_qty}
 
@@ -567,13 +648,11 @@ def act_on_suggestion(suggestion_id: int, req: BuySuggestionAction, auth: Auth =
 # --- F12: Market Price Tracker ---
 
 @router.get("/prices")
-def list_prices(
-    category: str = Query("all"),
-    location: str = Query("Jaipur"),
-) -> dict[str, Any]:
+def list_prices(category: str = Query("all"), auth: Auth = Depends(get_auth)) -> dict[str, Any]:
+    """What this shop paid recently. The demo shop shows clearly marked sample prices."""
+    shop_id = require_shop(auth)
     with db_session() as conn:
-        items = get_market_prices(conn, category=category, location=location)
-        return {"location": location, "items": items}
+        return _prices_for(conn, shop_id, category)
 
 
 @router.post("/prices")
@@ -608,8 +687,8 @@ def sync_offline_actions(req: SyncBatchRequest, auth: Auth = Depends(get_auth)) 
                     sug_id = int(action.payload["suggestion_id"])
                     status = action.payload["status"]
                     conn.execute(
-                        "UPDATE buy_suggestions SET status = ? WHERE id = ? AND shop_id = ?",
-                        (status, sug_id, req.shop_id),
+                        "UPDATE buy_suggestions SET status = ?, acted_on = ? WHERE id = ? AND shop_id = ?",
+                        (status, today_ist().isoformat(), sug_id, req.shop_id),
                     )
                     res = {"suggestion_id": sug_id, "status": status}
                 else:
